@@ -1118,7 +1118,12 @@ machine(MachineType:Directory, "AMD Baseline protocol")
   }
 
   action(wd_writeBackData, "wd", desc="Write back data if needed") {
-    if (tbe.wtData || tbe.atomicData || tbe.Dirty == false) {
+    // Only write memory when the block was modified: write-through or DMA
+    // write data, an atomic, or dirty data from a probe response (all set
+    // tbe.Dirty or wtData/atomicData). Clean data came from memory or the
+    // (always clean) L3, so writing it back only adds a memory write per
+    // read.
+    if (tbe.wtData || tbe.atomicData || tbe.Dirty) {
       // Only perform atomics in the directory if the SLC bit is set, or
       // if the L2 is WT
       if (tbe.atomicData && (tbe.isSLCSet || !L2isWB)) {
