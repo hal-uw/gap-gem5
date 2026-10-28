@@ -165,6 +165,14 @@ def addRunFSOptions(parser):
     )
 
     parser.add_argument(
+        "--no-kernel-stats-dump",
+        action="store_true",
+        default=False,
+        help="Do not reset/dump stats at GPU kernel and blit kernel "
+        "boundaries; only the end-of-run dump (and any m5 dumpstats from the "
+        "guest) is written",
+    )
+    parser.add_argument(
         "--exit-after-gpu-kernel",
         type=int,
         default=-1,
@@ -308,19 +316,22 @@ def runGpuFSSystem(args):
             m5.checkpoint(args.checkpoint_dir)
             break
         elif "GPU Kernel Started" in exit_event.getCause():
-            m5.stats.reset()
+            if not args.no_kernel_stats_dump:
+                m5.stats.reset()
         elif "GPU Kernel Completed" in exit_event.getCause():
             if kernels_completed == args.exit_after_gpu_kernel:
                 print(f"Exiting after GPU kernel {kernels_completed}")
                 break
             kernels_completed += 1
             tasks_completed += 1
-            m5.stats.dump()
-            m5.stats.reset()
+            if not args.no_kernel_stats_dump:
+                m5.stats.dump()
+                m5.stats.reset()
         elif "GPU Blit Kernel Completed" in exit_event.getCause():
             tasks_completed += 1
-            m5.stats.dump()
-            m5.stats.reset()
+            if not args.no_kernel_stats_dump:
+                m5.stats.dump()
+                m5.stats.reset()
         elif "Skipping GPU Kernel" in exit_event.getCause():
             print(f"Skipping GPU kernel {kernels_completed}")
             kernels_completed += 1
