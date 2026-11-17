@@ -282,6 +282,11 @@ GlobalMemPipeline::getNextReadyResp()
         return nullptr;
     }
 
+    // Nothing has completed yet, so the scan below cannot find a request.
+    if (numRespDone == 0) {
+        return nullptr;
+    }
+
     auto l_hash =  [](const std::pair<uint8_t, uint8_t>& p) -> std::size_t {
         return (static_cast<uint16_t>(p.first) << 8) | p.second;
     };
@@ -328,7 +333,14 @@ GlobalMemPipeline::completeRequest(GPUDynInstPtr gpuDynInst)
     // assert(gmOrderedRespBuffer.begin()->second.second);
     // remove this instruction from the buffer by its
     // unique seq ID
-    gmOrderedRespBuffer.erase(gpuDynInst->seqNum());
+    auto done_req = gmOrderedRespBuffer.find(gpuDynInst->seqNum());
+    if (done_req != gmOrderedRespBuffer.end()) {
+        if (done_req->second.second) {
+            assert(numRespDone > 0);
+            --numRespDone;
+        }
+        gmOrderedRespBuffer.erase(done_req);
+    }
 }
 
 void
@@ -365,7 +377,10 @@ GlobalMemPipeline::handleResponse(GPUDynInstPtr gpuDynInst)
     // then it ought to already be in the ordered response
     // buffer
     assert(mem_req != gmOrderedRespBuffer.end());
-    mem_req->second.second = true;
+    if (!mem_req->second.second) {
+        mem_req->second.second = true;
+        ++numRespDone;
+    }
 }
 
 void

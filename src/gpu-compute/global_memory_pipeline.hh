@@ -147,6 +147,11 @@ class GlobalMemPipeline
      */
     std::map<uint64_t, std::pair<GPUDynInstPtr, bool>> gmOrderedRespBuffer;
 
+    // Number of entries in gmOrderedRespBuffer whose done flag is set. Lets
+    // getNextReadyResp() return at once, instead of scanning the whole map
+    // every cycle, while every outstanding request is still waiting.
+    unsigned numRespDone = 0;
+
     // Global Memory Request FIFO: all global memory requests
     // are issued to this FIFO from the memory pipelines
     std::queue<GPUDynInstPtr> gmIssuedRequests;
