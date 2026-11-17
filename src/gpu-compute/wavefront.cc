@@ -845,8 +845,9 @@ Wavefront::isOldestInstFlatMem()
 bool
 Wavefront::stopFetch()
 {
-    for (auto it : instructionBuffer) {
-        GPUDynInstPtr ii = it;
+    // Called for every wave every cycle: iterate by reference, since
+    // copying each shared_ptr costs two atomic refcount updates.
+    for (const auto &ii : instructionBuffer) {
         if (ii->isReturn() || ii->isBranch() || ii->isEndOfKernel()) {
             return true;
         }
