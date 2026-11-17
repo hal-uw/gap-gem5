@@ -92,8 +92,11 @@ class VIPERCoalescer : public GPUCoalescer
     // lookups. Join only the preceding request when the 64-byte block
     // matches, the originating quad differs, and no word overlaps.
     // Words in a lookup are ordered by address, copies by lane ID.
+    // With distinct_word_blocks, an instruction whose active lanes all use
+    // different words instead gets one request per 64-byte block, in the
+    // order the quads first reach each block (numLookups is unchanged).
     static AtomicCoalescingResult groupAtomicLanes(
-        const AtomicLaneAddresses &addresses);
+        const AtomicLaneAddresses &addresses, bool distinct_word_blocks);
 
     void coalescePackets(PerInstPackets &packets) override;
     void issueReadyRequests(Addr address) override;
@@ -105,6 +108,7 @@ class VIPERCoalescer : public GPUCoalescer
     void makeWriteCompletePkts(CoalescedRequest* crequest);
 
     const bool m_atomic_lane_grouping;
+    const bool m_atomic_distinct_word_blocks;
 
     // current cache invalidation packet
     // nullptr if there is no active cache invalidation request

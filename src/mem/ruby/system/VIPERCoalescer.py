@@ -44,3 +44,9 @@ class VIPERCoalescer(RubyGPUCoalescer):
         "Group atomic lanes into 64-byte requests and issue each line's "
         "instruction groups together",
     )
+    atomic_distinct_word_blocks = Param.Bool(
+        False,
+        "With atomic_lane_grouping: when no two active lanes of an atomic "
+        "instruction share a word, make one request per 64-byte block "
+        "(MI300X unit-stride case) instead of the per-quad grouping",
+    )

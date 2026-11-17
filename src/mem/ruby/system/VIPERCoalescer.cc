@@ -61,6 +61,7 @@ namespace ruby
 VIPERCoalescer::VIPERCoalescer(const Params &p)
     : GPUCoalescer(p),
       m_atomic_lane_grouping(p.atomic_lane_grouping),
+      m_atomic_distinct_word_blocks(p.atomic_distinct_word_blocks),
       m_cache_inv_pkt(nullptr),
       m_num_pending_invs(0)
 {
@@ -71,9 +72,11 @@ VIPERCoalescer::~VIPERCoalescer()
 }
 
 VIPERCoalescer::AtomicCoalescingResult
-VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses)
+VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses,
+                                 bool distinct_word_blocks)
 {
     AtomicCoalescingResult result;
+    std::vector<unsigned> visit_order;   // active lanes, in quad visit order
     // p selects a quad within a quarter; quarter selects a 16-lane quarter.
     for (unsigned p = 0; p < 4; ++p) {
         for (unsigned quarter = 0; quarter < 4; ++quarter) {
@@ -85,6 +88,7 @@ VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses)
                     const Addr addr = *addresses[lane];
                     assert(addr % 4 == 0);
                     blocks[addr & ~Addr(63)][addr].push_back(lane);
+                    visit_order.push_back(lane);
                 }
             }
 
@@ -124,6 +128,32 @@ VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses)
                     }
                 }
             }
+        }
+    }
+
+    if (distinct_word_blocks) {
+        // MI300X sends one request per 64-byte block when every active lane
+        // uses a different word (e.g. unit stride: 4 requests for 64 lanes
+        // of 4-byte words, 8 for 8-byte words), where the per-quad rule
+        // above gives up to 16.
+        std::vector<Addr> words;
+        for (unsigned lane : visit_order) {
+            words.push_back(*addresses[lane]);
+        }
+        std::sort(words.begin(), words.end());
+        if (std::adjacent_find(words.begin(), words.end()) == words.end()) {
+            std::vector<AtomicCoalescingGroup> per_block;
+            std::map<Addr, size_t> index;   // block -> position in per_block
+            for (unsigned lane : visit_order) {
+                const Addr block = *addresses[lane] & ~Addr(63);
+                auto it = index.find(block);
+                if (it == index.end()) {
+                    it = index.emplace(block, per_block.size()).first;
+                    per_block.push_back({block, lane / 4, {}});
+                }
+                per_block[it->second].lanes.push_back(lane);
+            }
+            result.groups = std::move(per_block);
         }
     }
     return result;
@@ -175,7 +205,8 @@ VIPERCoalescer::coalescePackets(PerInstPackets &packets)
         addresses[lane] = pkt->getAddr();
     }
 
-    const auto grouping = groupAtomicLanes(addresses);
+    const auto grouping =
+        groupAtomicLanes(addresses, m_atomic_distinct_word_blocks);
     const int num_groups = grouping.groups.size();
     fatal_if(num_groups > m_max_outstanding_requests,
              "Atomic instruction needs %d request slots, configured limit "
