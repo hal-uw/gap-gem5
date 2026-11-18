@@ -72,6 +72,8 @@ CacheMemory::CacheMemory(const Params &p)
     dataArray(p.dataArrayBanks, p.dataAccessLatency, p.start_index_bit),
     tagArray(p.tagArrayBanks, p.tagAccessLatency, p.start_index_bit),
     atomicALUArray(p.atomicALUs, p.atomicLatency),
+    m_atomic_alu_queue(p.atomicALUQueue),
+    m_atomic_alu_block_bytes(p.atomicALUBlockBytes),
     cacheMemoryStats(this)
 {
     m_cache_size = p.size;
@@ -702,7 +704,8 @@ CacheMemory::recordRequestType(CacheRequestType requestType, Addr addr)
         cacheMemoryStats.numTagArrayWrites++;
         return;
     case CacheRequestType_AtomicALUOperation:
-        if (m_resource_stalls)
+        // In queue mode the ALU is booked by atomicALUQueueDelay*().
+        if (m_resource_stalls && !m_atomic_alu_queue)
             atomicALUArray.reserve(addr);
         cacheMemoryStats.numAtomicALUOperations++;
         return;
@@ -710,6 +713,48 @@ CacheMemory::recordRequestType(CacheRequestType requestType, Addr addr)
         warn("CacheMemory access_type not found: %s",
              CacheRequestType_to_string(requestType));
     }
+}
+
+Tick
+CacheMemory::atomicALUQueueDelay(Addr addr, const WriteMask &mask)
+{
+    if (!m_atomic_alu_queue || !m_resource_stalls) {
+        return 0;
+    }
+    const Addr line = ruby::makeLineAddress(addr, floorLog2(m_block_size));
+    const int g = m_atomic_alu_block_bytes;
+    if (g <= 0 || g >= m_block_size || mask.getBlockSize() != m_block_size) {
+        return atomicALUQueueDelayLine(addr);
+    }
+    panic_if(m_block_size % g != 0,
+             "atomicALUBlockBytes %d does not divide the %d-byte line",
+             g, m_block_size);
+    const int first = mask.firstBitSet(true);
+    if (first >= m_block_size) {
+        return atomicALUQueueDelayLine(addr);
+    }
+    int last = first;
+    for (int i = first; i < m_block_size; ++i) {
+        if (mask.test(i)) {
+            last = i;
+        }
+    }
+    return atomicALUArray.queueAccess(line + (first / g) * g,
+                                      line + (last / g + 1) * g, g);
+}
+
+Tick
+CacheMemory::atomicALUQueueDelayLine(Addr addr)
+{
+    if (!m_atomic_alu_queue || !m_resource_stalls) {
+        return 0;
+    }
+    const Addr line = ruby::makeLineAddress(addr, floorLog2(m_block_size));
+    // Book every block of the line, so later per-block atomics wait for it.
+    const Addr g = (m_atomic_alu_block_bytes > 0 &&
+                    m_atomic_alu_block_bytes < m_block_size)
+                   ? m_atomic_alu_block_bytes : m_block_size;
+    return atomicALUArray.queueAccess(line, line + m_block_size, g);
 }
 
 bool
@@ -738,6 +783,7 @@ CacheMemory::checkResourceAvailable(CacheResourceType res, Addr addr)
             return false;
         }
     } else if (res == CacheResourceType_AtomicALUArray) {
+        if (m_atomic_alu_queue) return true;   // waits are added to responses
         if (atomicALUArray.tryAccess(addr)) return true;
         else {
             DPRINTF(RubyResourceStalls,

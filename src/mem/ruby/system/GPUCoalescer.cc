@@ -1006,26 +1006,34 @@ GPUCoalescer::atomicCallback(Addr address,
     assert(address == makeLineAddress(address));
     assert(coalescedTable.count(address));
 
-    auto crequest = coalescedTable.at(address).front();
+    // Groups of one instruction can complete out of order (the L2 may delay
+    // groups in different 64 B blocks differently), so find the request by
+    // its instruction and group instead of taking the line's head.
+    auto &queue = coalescedTable.at(address);
+    auto pos = queue.begin();
+    while (pos != queue.end() &&
+           !((*pos)->getSeqNum() == instSeqNum && groupId >= 0 &&
+             (*pos)->getGroupId() == static_cast<unsigned>(groupId))) {
+        ++pos;
+    }
+    fatal_if(pos == queue.end(),
+             "Atomic response at %#x for instruction %d group %d matches no "
+             "request (line head: instruction %d group %d)", address,
+             instSeqNum, groupId, queue.front()->getSeqNum(),
+             queue.front()->getGroupId());
+    auto crequest = *pos;
 
     fatal_if((crequest->getRubyType() != RubyRequestType_ATOMIC &&
               crequest->getRubyType() != RubyRequestType_ATOMIC_RETURN &&
               crequest->getRubyType() != RubyRequestType_ATOMIC_NO_RETURN),
              "atomicCallback saw non-atomic type response\n");
-
-    fatal_if(crequest->getSeqNum() != instSeqNum || groupId < 0 ||
-             crequest->getGroupId() != static_cast<unsigned>(groupId),
-             "Atomic response at %#x: expected instruction %d group %d, "
-             "received instruction %d group %d", address,
-             crequest->getSeqNum(), crequest->getGroupId(), instSeqNum,
-             groupId);
     fatal_if(!crequest->isIssued(), "Atomic response for an unissued request");
 
     hitCallback(crequest, mach, (DataBlock&)data, true,
                 crequest->getIssueTime(), Cycles(0), Cycles(0), false, false);
 
     delete crequest;
-    coalescedTable.at(address).pop_front();
+    queue.erase(pos);
 
     if (coalescedTable.at(address).empty()) {
         coalescedTable.erase(address);

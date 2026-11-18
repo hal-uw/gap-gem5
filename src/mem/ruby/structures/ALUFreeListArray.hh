@@ -31,6 +31,8 @@
 #define __MEM_RUBY_STRUCTURES_ALUFREELISTARRAY_HH__
 
 #include <deque>
+#include <unordered_map>
+#include <vector>
 
 #include "base/intmath.hh"
 #include "mem/ruby/common/TypeDefines.hh"
@@ -68,12 +70,30 @@ class ALUFreeListArray
     int m_block_size_bits = 0;
     std::deque<AccessRecord> busyALUs;
     unsigned int occupiedALUs;
+
+    // Service-queue model (queueAccess): each block with booked atomics has
+    // a busy run [start, end) of back-to-back atomics; a block is served by
+    // one ALU at a time.
+    struct BusyRun
+    {
+        Tick start;
+        Tick end;
+    };
+    std::unordered_map<Addr, BusyRun> blockBusy;
   public:
     ALUFreeListArray(unsigned int num_ALUs, Tick access_latency);
 
     bool tryAccess(Addr addr);
 
     void reserve(Addr addr);
+
+    // Service-queue model, used instead of tryAccess/reserve: an atomic on
+    // bytes [start, end) never stalls. It starts once every block_bytes
+    // block of the range has finished its earlier atomics and fewer than
+    // numALUs other blocks are being served, keeps its blocks busy for the
+    // same (accessLatency - 1) cycles as reserve(), and the function returns
+    // how long it waited (0 if it starts at once).
+    Tick queueAccess(Addr start, Addr end, Addr block_bytes);
 
     Tick
     getLatency() const

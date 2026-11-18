@@ -67,6 +67,17 @@ class RubyCache(SimObject):
     # Zero atomic latency corresponds to instantanous atomic ALU operations
     atomicLatency = Param.Cycles(0, "Cycles for an atomic ALU operation")
     atomicALUs = Param.Int(64, "Number of atomic ALUs")
+    atomicALUQueue = Param.Bool(
+        False,
+        "Model the atomic ALUs as a service queue: atomics never stall the "
+        "request queue; the protocol delays each atomic's response by its "
+        "wait for a free ALU and block (CacheMemory::atomicALUQueueDelay)",
+    )
+    atomicALUBlockBytes = Param.Int(
+        0,
+        "With atomicALUQueue: bytes an atomic keeps busy, its written bytes "
+        "rounded out to this size; 0 or the line size: the whole line",
+    )
 
     dataArrayBanks = Param.Int(1, "Number of banks for the data array")
     tagArrayBanks = Param.Int(1, "Number of banks for the tag array")

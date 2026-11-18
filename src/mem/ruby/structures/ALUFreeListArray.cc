@@ -29,6 +29,9 @@
 
 #include "mem/ruby/structures/ALUFreeListArray.hh"
 
+#include <algorithm>
+#include <iterator>
+
 #include "base/intmath.hh"
 #include "mem/ruby/system/RubySystem.hh"
 #include "sim/cur_tick.hh"
@@ -108,6 +111,61 @@ void ALUFreeListArray::reserve(Addr addr)
             curTick(), curTick() + ((accessLatency - 1) * clockPeriod)));
 
     occupiedALUs++;
+}
+
+Tick ALUFreeListArray::queueAccess(Addr start, Addr end, Addr block_bytes)
+{
+    if (accessLatency == 0)
+        return 0;
+    assert(start < end && block_bytes > 0);
+    assert(start % block_bytes == 0 && end % block_bytes == 0);
+
+    const Tick now = curTick();
+    const Tick service = (accessLatency - 1) * clockPeriod;
+    auto own = [&](Addr b) { return b >= start && b < end; };
+
+    // Blocks whose last booked atomic has finished are idle: forget them.
+    for (auto it = blockBusy.begin(); it != blockBusy.end();) {
+        it = it->second.end <= now ? blockBusy.erase(it) : std::next(it);
+    }
+
+    // The atomic's own blocks serve one atomic at a time, in arrival order.
+    Tick begin = now;
+    for (Addr b = start; b < end; b += block_bytes) {
+        auto it = blockBusy.find(b);
+        if (it != blockBusy.end())
+            begin = std::max(begin, it->second.end);
+    }
+
+    // At most numALUs blocks are served at once: while numALUs other blocks'
+    // busy runs overlap [begin, begin + service), move begin to the earliest
+    // end among them.
+    while (true) {
+        unsigned overlapping = 0;
+        Tick earliest_end = MaxTick;
+        for (const auto &[b, run] : blockBusy) {
+            if (!own(b) && run.start < begin + service && run.end > begin) {
+                ++overlapping;
+                earliest_end = std::min(earliest_end, run.end);
+            }
+        }
+        if (overlapping < numALUs)
+            break;
+        begin = earliest_end;
+    }
+
+    // Book the atomic: it extends each own block's busy run, or starts a new
+    // run if the block would otherwise be idle before it.
+    const Tick finish = begin + service;
+    for (Addr b = start; b < end; b += block_bytes) {
+        auto [it, inserted] = blockBusy.try_emplace(b, BusyRun{begin, finish});
+        if (!inserted) {
+            if (it->second.end < begin)
+                it->second.start = begin;
+            it->second.end = finish;
+        }
+    }
+    return begin - now;
 }
 
 } // namespace ruby

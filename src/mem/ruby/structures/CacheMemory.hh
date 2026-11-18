@@ -49,6 +49,7 @@
 #include "mem/cache/replacement_policies/base.hh"
 #include "mem/cache/replacement_policies/replaceable_entry.hh"
 #include "mem/ruby/common/DataBlock.hh"
+#include "mem/ruby/common/WriteMask.hh"
 #include "mem/ruby/protocol/CacheRequestType.hh"
 #include "mem/ruby/protocol/CacheResourceType.hh"
 #include "mem/ruby/slicc_interface/AbstractCacheEntry.hh"
@@ -154,6 +155,15 @@ class CacheMemory : public SimObject
     bool checkResourceAvailable(CacheResourceType res, Addr addr);
     void recordRequestType(CacheRequestType requestType, Addr addr);
 
+    // Atomic ALU as a service queue (atomicALUQueue): the AtomicALUArray
+    // resource never stalls; instead the protocol adds this wait to the
+    // atomic's response. The atomic occupies the bytes its mask writes,
+    // rounded out to atomicALUBlockBytes (the whole line if 0, if the mask is
+    // empty, or for atomicALUQueueDelayLine). Both return 0 when
+    // atomicALUQueue is off.
+    Tick atomicALUQueueDelay(Addr addr, const WriteMask &mask);
+    Tick atomicALUQueueDelayLine(Addr addr);
+
     // hardware transactional memory
     void htmAbortTransaction();
     void htmCommitTransaction();
@@ -194,6 +204,8 @@ class CacheMemory : public SimObject
     BankedArray dataArray;
     BankedArray tagArray;
     ALUFreeListArray atomicALUArray;
+    bool m_atomic_alu_queue;
+    int m_atomic_alu_block_bytes;
 
     int m_cache_size;
     int m_cache_num_sets;
