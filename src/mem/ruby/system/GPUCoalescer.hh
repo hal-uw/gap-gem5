@@ -109,9 +109,10 @@ class UncoalescedTable
 class CoalescedRequest
 {
   public:
-    CoalescedRequest(uint64_t _seqNum)
-        : seqNum(_seqNum), issueTime(Cycles(0)),
-          rubyType(RubyRequestType_NULL)
+    CoalescedRequest(uint64_t _seqNum, unsigned _groupId = 0,
+                     unsigned _groupCount = 1)
+        : seqNum(_seqNum), groupId(_groupId), groupCount(_groupCount),
+          issueTime(Cycles(0)), rubyType(RubyRequestType_NULL)
     {}
     ~CoalescedRequest() {}
 
@@ -121,6 +122,10 @@ class CoalescedRequest
     void setRubyType(RubyRequestType type) { rubyType = type; }
 
     uint64_t getSeqNum() const { return seqNum; }
+    unsigned getGroupId() const { return groupId; }
+    unsigned getGroupCount() const { return groupCount; }
+    bool isIssued() const { return issued; }
+    void markIssued() { assert(!issued); issued = true; }
     PacketPtr getFirstPkt() const { return pkts[0]; }
     Cycles getIssueTime() const { return issueTime; }
     RubyRequestType getRubyType() const { return rubyType; }
@@ -128,6 +133,9 @@ class CoalescedRequest
 
   private:
     uint64_t seqNum;
+    unsigned groupId;
+    unsigned groupCount; // Groups of this instruction for this Ruby line.
+    bool issued = false;
     Cycles issueTime;
     RubyRequestType rubyType;
     std::vector<PacketPtr> pkts;
@@ -315,7 +323,8 @@ class GPUCoalescer : public RubyPort
        might be const coming from SLICC */
     virtual void atomicCallback(Addr address,
                                 MachineType mach,
-                                const DataBlock& data);
+                                const DataBlock& data,
+                                uint64_t instSeqNum, int groupId);
 
     RequestStatus makeRequest(PacketPtr pkt) override;
     int outstandingCount() const override { return m_outstanding_count; }
@@ -421,6 +430,14 @@ class GPUCoalescer : public RubyPort
     // not be reached, a new coalesced request is created and added to the
     // "target" list of the coalescedTable.
     bool coalescePacket(PacketPtr pkt);
+
+    // Coalesce packets currently available for one instruction. A protocol
+    // may require the complete instruction before constructing requests.
+    virtual void coalescePackets(PerInstPackets &packets);
+
+    // Issue eligible requests at a line's head, including a protocol's
+    // atomic batch. Callback paths must not reissue an in-flight request.
+    virtual void issueReadyRequests(Addr address);
 
     EventFunctionWrapper issueEvent;
 

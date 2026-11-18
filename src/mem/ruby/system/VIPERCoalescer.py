@@ -39,3 +39,8 @@ class VIPERCoalescer(RubyGPUCoalescer):
 
     max_inv_per_cycle = Param.Int(32, "max invalidations per cycle")
     max_wb_per_cycle = Param.Int(32, "max writebacks per cycle")
+    atomic_lane_grouping = Param.Bool(
+        False,
+        "Group atomic lanes into 64-byte requests and issue each line's "
+        "instruction groups together",
+    )

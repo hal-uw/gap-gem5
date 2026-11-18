@@ -31,6 +31,10 @@
 
 #include "mem/ruby/system/VIPERCoalescer.hh"
 
+#include <algorithm>
+#include <cassert>
+#include <map>
+
 #include "base/logging.hh"
 #include "base/str.hh"
 #include "cpu/testers/rubytest/RubyTester.hh"
@@ -56,6 +60,7 @@ namespace ruby
 
 VIPERCoalescer::VIPERCoalescer(const Params &p)
     : GPUCoalescer(p),
+      m_atomic_lane_grouping(p.atomic_lane_grouping),
       m_cache_inv_pkt(nullptr),
       m_num_pending_invs(0)
 {
@@ -63,6 +68,178 @@ VIPERCoalescer::VIPERCoalescer(const Params &p)
 
 VIPERCoalescer::~VIPERCoalescer()
 {
+}
+
+VIPERCoalescer::AtomicCoalescingResult
+VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses)
+{
+    AtomicCoalescingResult result;
+    // p selects a quad within a quarter; quarter selects a 16-lane quarter.
+    for (unsigned p = 0; p < 4; ++p) {
+        for (unsigned quarter = 0; quarter < 4; ++quarter) {
+            const unsigned quad = p + 4 * quarter;
+            // Ordered maps give ascending block and word order.
+            std::map<Addr, std::map<Addr, std::vector<unsigned>>> blocks;
+            for (unsigned lane = 4 * quad; lane < 4 * quad + 4; ++lane) {
+                if (addresses[lane]) {
+                    const Addr addr = *addresses[lane];
+                    assert(addr % 4 == 0);
+                    blocks[addr & ~Addr(63)][addr].push_back(lane);
+                }
+            }
+
+            for (const auto &[block, words] : blocks) {
+                size_t copies = 0;
+                for (const auto &[word, lanes] : words) {
+                    copies = std::max(copies, lanes.size());
+                }
+                for (size_t k = 0; k < copies; ++k) {
+                    std::vector<unsigned> lookup;
+                    for (const auto &[word, lanes] : words) {
+                        if (k < lanes.size()) {
+                            lookup.push_back(lanes[k]);
+                        }
+                    }
+                    ++result.numLookups;
+
+                    bool join = false;
+                    if (!result.groups.empty()) {
+                        const auto &last = result.groups.back();
+                        join = last.blockAddr == block &&
+                               last.originQuad != quad;
+                        for (unsigned lane : lookup) {
+                            for (unsigned previous : last.lanes) {
+                                if (addresses[lane] == addresses[previous]) {
+                                    join = false;
+                                }
+                            }
+                        }
+                    }
+                    if (join) {
+                        auto &lanes = result.groups.back().lanes;
+                        lanes.insert(lanes.end(), lookup.begin(),
+                                     lookup.end());
+                    } else {
+                        result.groups.push_back({block, quad, lookup});
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
+void
+VIPERCoalescer::coalescePackets(PerInstPackets &packets)
+{
+    if (packets.empty()) {
+        return;
+    }
+    if (!m_atomic_lane_grouping || !packets.front()->isAtomicOp() ||
+        m_usingRubyTester || m_ruby_system->getWarmupEnabled() ||
+        m_ruby_system->getCooldownEnabled()) {
+        GPUCoalescer::coalescePackets(packets);
+        return;
+    }
+
+    const auto seq_num = packets.front()->req->getReqInstSeqNum();
+    // Translation can deliver lanes in any order and across several cycles.
+    // No packets from this instruction have been coalesced on this path yet.
+    const int remaining = uncoalescedTable.getPacketsRemaining(seq_num);
+    assert(remaining >= 0);
+    fatal_if(packets.size() > static_cast<size_t>(remaining),
+             "Too many packets for atomic instruction %d", seq_num);
+    if (packets.size() != static_cast<size_t>(remaining)) {
+        return;
+    }
+
+    AtomicLaneAddresses addresses{};
+    std::array<PacketPtr, 64> lane_packets{};
+    const auto size = packets.front()->getSize();
+    const auto type = getRequestType(packets.front());
+    for (auto pkt : packets) {
+        auto *ruby_state = safe_cast<RubyPort::SenderState *>(
+            pkt->senderState);
+        auto *cu_state = safe_cast<ComputeUnit::DataPort::SenderState *>(
+            ruby_state->predecessor);
+        const auto lane = cu_state->port_index;
+        fatal_if(lane < 0 || lane >= 64,
+                 "Atomic packet has invalid lane %d", lane);
+        fatal_if(lane_packets[lane], "Duplicate atomic lane %d", lane);
+        fatal_if(!pkt->isAtomicOp() || getRequestType(pkt) != type ||
+                 pkt->req->getReqInstSeqNum() != seq_num ||
+                 (size != 4 && size != 8) || pkt->getSize() != size ||
+                 pkt->getAddr() % size != 0,
+                 "Atomic grouping requires aligned 4/8-byte lane packets");
+        lane_packets[lane] = pkt;
+        addresses[lane] = pkt->getAddr();
+    }
+
+    const auto grouping = groupAtomicLanes(addresses);
+    const int num_groups = grouping.groups.size();
+    fatal_if(num_groups > m_max_outstanding_requests,
+             "Atomic instruction needs %d request slots, configured limit "
+             "is %d", num_groups, m_max_outstanding_requests);
+    if (num_groups > m_max_outstanding_requests - m_outstanding_count) {
+        return;
+    }
+
+    DPRINTF(GPUCoalescer, "Atomic inst %d: %d lanes, %d lookups, "
+            "%d requests\n", seq_num, packets.size(), grouping.numLookups,
+            num_groups);
+    std::map<Addr, unsigned> groups_per_line;
+    for (const auto &group : grouping.groups) {
+        ++groups_per_line[makeLineAddress(group.blockAddr)];
+    }
+    for (unsigned id = 0; id < grouping.groups.size(); ++id) {
+        const auto &group = grouping.groups[id];
+        const Addr line = makeLineAddress(group.blockAddr);
+        auto *request = new CoalescedRequest(
+            seq_num, id, groups_per_line.at(line));
+        for (unsigned lane : group.lanes) {
+            request->insertPacket(lane_packets[lane]);
+        }
+        request->setRubyType(type);
+        request->setIssueTime(curCycle());
+        auto &queue = coalescedTable[line];
+        // The line's first instruction is eligible to issue as a batch.
+        // Later instructions remain queued until that batch completes.
+        if (queue.empty()) {
+            coalescedReqs[seq_num].push_back(request);
+        }
+        queue.push_back(request);
+        ++m_outstanding_count;
+    }
+    packets.clear();
+}
+
+void
+VIPERCoalescer::issueReadyRequests(Addr address)
+{
+    const auto &queue = coalescedTable.at(address);
+    auto *head = queue.front();
+    if (!m_atomic_lane_grouping || !head->getFirstPkt()->isAtomicOp()) {
+        GPUCoalescer::issueReadyRequests(address);
+        return;
+    }
+    if (head->isIssued()) {
+        return;
+    }
+
+    unsigned count = 0;
+    for (auto *request : queue) {
+        if (request->getSeqNum() != head->getSeqNum()) {
+            break;
+        }
+        assert(request->getFirstPkt()->isAtomicOp());
+        assert(request->getGroupCount() == head->getGroupCount());
+        request->markIssued();
+        issueRequest(request);
+        ++count;
+    }
+    fatal_if(count != head->getGroupCount(),
+             "Atomic batch for %#x has %d requests, expected %d", address,
+             count, head->getGroupCount());
 }
 
 // Places an uncoalesced packet in uncoalescedTable. If the packet is a
@@ -166,6 +343,8 @@ VIPERCoalescer::issueRequest(CoalescedRequest* crequest)
                               PrefetchBit_No, proc_id, 100,
                               blockSize, accessMask,
                               dataBlock, atomicOps, crequest->getSeqNum());
+        msg->m_atomicGroupId = crequest->getGroupId();
+        msg->m_atomicGroupCount = crequest->getGroupCount();
     } else {
         msg = std::make_shared<RubyRequest>(clockEdge(), blockSize,
                               m_ruby_system, pkt->getAddr(), pkt->getSize(),

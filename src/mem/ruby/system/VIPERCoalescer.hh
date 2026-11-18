@@ -32,7 +32,10 @@
 #ifndef __MEM_RUBY_SYSTEM_VIPERCOALESCER_HH__
 #define __MEM_RUBY_SYSTEM_VIPERCOALESCER_HH__
 
+#include <array>
 #include <iostream>
+#include <optional>
+#include <vector>
 
 #include "mem/ruby/common/Address.hh"
 #include "mem/ruby/common/Consumer.hh"
@@ -68,11 +71,40 @@ class VIPERCoalescer : public GPUCoalescer
     void issueRequest(CoalescedRequest* crequest) override;
 
   private:
+    // One wave64 instruction; nullopt marks an inactive lane. The caller
+    // supplies naturally aligned, equal-width 4- or 8-byte accesses.
+    using AtomicLaneAddresses = std::array<std::optional<Addr>, 64>;
+
+    struct AtomicCoalescingGroup
+    {
+        Addr blockAddr;               // Aligned 64-byte block.
+        unsigned originQuad;          // Unchanged when a lookup joins.
+        std::vector<unsigned> lanes;  // One operation per lane.
+    };
+
+    struct AtomicCoalescingResult
+    {
+        unsigned numLookups = 0;
+        std::vector<AtomicCoalescingGroup> groups;
+    };
+
+    // Group atomic lanes using quarter-interleaved quads and repeated-word
+    // lookups. Join only the preceding request when the 64-byte block
+    // matches, the originating quad differs, and no word overlaps.
+    // Words in a lookup are ordered by address, copies by lane ID.
+    static AtomicCoalescingResult groupAtomicLanes(
+        const AtomicLaneAddresses &addresses);
+
+    void coalescePackets(PerInstPackets &packets) override;
+    void issueReadyRequests(Addr address) override;
+
     void invTCP();
     void invTCC(PacketPtr pkt);
 
     // make write-complete response packets from original write request packets
     void makeWriteCompletePkts(CoalescedRequest* crequest);
+
+    const bool m_atomic_lane_grouping;
 
     // current cache invalidation packet
     // nullptr if there is no active cache invalidation request

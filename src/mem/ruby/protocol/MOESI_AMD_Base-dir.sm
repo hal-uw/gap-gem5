@@ -170,6 +170,8 @@ machine(MachineType:Directory, "AMD Baseline protocol")
     // Note, protocol invariant: atomicData = atomicDataReturn || atomicDataNoReturn;
     bool atomicDataReturn, desc="Got Atomic op and need return value?",default="false";
     bool atomicDataNoReturn, desc="Got Atomic op and don't need return value?",default="false";
+    uint64_t atomicInstSeqNum, default="0", desc="Atomic instruction";
+    int atomicGroupId, default="-1", desc="Atomic group within instruction";
     Cycles InitialRequestTime, desc="...";
     Cycles ForwardRequestTime, desc="...";
     Cycles ProbeRequestStartTime, desc="...";
@@ -497,6 +499,10 @@ machine(MachineType:Directory, "AMD Baseline protocol")
       out_msg.ProbeRequestStartTime := tbe.ProbeRequestStartTime;
       out_msg.OriginalResponder := tbe.LastSender;
       out_msg.CURequestor := tbe.CURequestor;
+      if (tbe.atomicData) {
+        out_msg.instSeqNum := tbe.atomicInstSeqNum;
+        out_msg.atomicGroupId := tbe.atomicGroupId;
+      }
       out_msg.L3Hit := tbe.L3Hit;
       DPRINTF(RubySlicc, "%s\n", out_msg);
     }
@@ -528,6 +534,10 @@ machine(MachineType:Directory, "AMD Baseline protocol")
       out_msg.isGLCSet := tbe.isGLCSet;
       out_msg.isSLCSet := tbe.isSLCSet;
       out_msg.CURequestor := tbe.CURequestor;
+      if (tbe.atomicData) {
+        out_msg.instSeqNum := tbe.atomicInstSeqNum;
+        out_msg.atomicGroupId := tbe.atomicGroupId;
+      }
       DPRINTF(RubySlicc, "%s\n", out_msg);
     }
   }
@@ -561,6 +571,8 @@ machine(MachineType:Directory, "AMD Baseline protocol")
         out_msg.isSLCSet := tbe.isSLCSet;
 	if(tbe.atomicData){
           out_msg.CURequestor := tbe.CURequestor;
+          out_msg.instSeqNum := tbe.atomicInstSeqNum;
+          out_msg.atomicGroupId := tbe.atomicGroupId;
 	}
         out_msg.L3Hit := tbe.L3Hit;
         DPRINTF(RubySlicc, "%s\n", out_msg);
@@ -1088,6 +1100,8 @@ machine(MachineType:Directory, "AMD Baseline protocol")
         tbe.writeMask.clear();
         tbe.writeMask.orMask(in_msg.writeMask);
         tbe.atomicData := true;
+        tbe.atomicInstSeqNum := in_msg.instSeqNum;
+        tbe.atomicGroupId := in_msg.atomicGroupId;
         if (in_msg.Type == CoherenceRequestType:AtomicReturn) {
           tbe.atomicDataReturn := true;
         } else {

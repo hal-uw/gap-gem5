@@ -458,8 +458,7 @@ GPUCoalescer::writeCallback(Addr address,
     if (coalescedTable.at(address).empty()) {
         coalescedTable.erase(address);
     } else {
-        auto nextRequest = coalescedTable.at(address).front();
-        issueRequest(nextRequest);
+        issueReadyRequests(address);
     }
 }
 
@@ -570,8 +569,7 @@ GPUCoalescer::readCallback(Addr address,
     if (coalescedTable.at(address).empty()) {
         coalescedTable.erase(address);
     } else {
-        auto nextRequest = coalescedTable.at(address).front();
-        issueRequest(nextRequest);
+        issueReadyRequests(address);
     }
 }
 
@@ -897,6 +895,23 @@ GPUCoalescer::coalescePacket(PacketPtr pkt)
 }
 
 void
+GPUCoalescer::coalescePackets(PerInstPackets &packets)
+{
+    packets.remove_if(
+        [this](PacketPtr pkt) { return coalescePacket(pkt); });
+}
+
+void
+GPUCoalescer::issueReadyRequests(Addr address)
+{
+    auto *request = coalescedTable.at(address).front();
+    if (!request->isIssued()) {
+        request->markIssued();
+        issueRequest(request);
+    }
+}
+
+void
 GPUCoalescer::completeIssue()
 {
     // Iterate over the maximum number of instructions we can coalesce
@@ -926,9 +941,7 @@ GPUCoalescer::completeIssue()
             // erase them from the list if coalescing is successful and
             // leave them in the list otherwise. This aggressively attempts
             // to coalesce as many packets as possible from the current inst.
-            pkt_list->remove_if(
-                [&](PacketPtr pkt) { return coalescePacket(pkt); }
-            );
+            coalescePackets(*pkt_list);
 
             if (coalescedReqs.count(seq_num)) {
                 auto& creqs = coalescedReqs.at(seq_num);
@@ -936,7 +949,8 @@ GPUCoalescer::completeIssue()
                     DPRINTF(GPUCoalescer, "Issued req type %s seqNum %d\n",
                             RubyRequestType_to_string(creq->getRubyType()),
                                                       seq_num);
-                    issueRequest(creq);
+                    issueReadyRequests(makeLineAddress(
+                        creq->getFirstPkt()->getAddr()));
                 }
                 coalescedReqs.erase(seq_num);
             }
@@ -986,7 +1000,8 @@ GPUCoalescer::kernelCallback(int wavefront_id)
 void
 GPUCoalescer::atomicCallback(Addr address,
                              MachineType mach,
-                             const DataBlock& data)
+                             const DataBlock& data,
+                             uint64_t instSeqNum, int groupId)
 {
     assert(address == makeLineAddress(address));
     assert(coalescedTable.count(address));
@@ -998,6 +1013,14 @@ GPUCoalescer::atomicCallback(Addr address,
               crequest->getRubyType() != RubyRequestType_ATOMIC_NO_RETURN),
              "atomicCallback saw non-atomic type response\n");
 
+    fatal_if(crequest->getSeqNum() != instSeqNum || groupId < 0 ||
+             crequest->getGroupId() != static_cast<unsigned>(groupId),
+             "Atomic response at %#x: expected instruction %d group %d, "
+             "received instruction %d group %d", address,
+             crequest->getSeqNum(), crequest->getGroupId(), instSeqNum,
+             groupId);
+    fatal_if(!crequest->isIssued(), "Atomic response for an unissued request");
+
     hitCallback(crequest, mach, (DataBlock&)data, true,
                 crequest->getIssueTime(), Cycles(0), Cycles(0), false, false);
 
@@ -1007,8 +1030,7 @@ GPUCoalescer::atomicCallback(Addr address,
     if (coalescedTable.at(address).empty()) {
         coalescedTable.erase(address);
     } else {
-        auto nextRequest = coalescedTable.at(address).front();
-        issueRequest(nextRequest);
+        issueReadyRequests(address);
     }
 }
 
