@@ -43,6 +43,10 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
    int TCC_select_xcd_id := 0;
    Cycles issue_latency := 40;  // time to send data down to TCC
    Cycles l2_hit_latency := 18;
+   // Forward atomic groups of any instruction while the line is in A
+   // (for VIPERCoalescer.atomic_same_line_pipelining); the TBE then counts
+   // outstanding groups instead of tracking one instruction.
+   bool atomic_multi_inst := "False";
 
   MessageBuffer * requestFromTCP, network="To", virtual_network="1", vnet_type="request";
   MessageBuffer * responseFromTCP, network="To", virtual_network="3", vnet_type="response";
@@ -287,7 +291,7 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
                  in_msg.Type == CoherenceResponseType:TDSysWBAck ||
                  in_msg.Type == CoherenceResponseType:NBSysWBAck);
           assert(is_valid(tbe));
-          assert(tbe.atomicInstSeqNum == in_msg.instSeqNum);
+          assert(atomic_multi_inst || tbe.atomicInstSeqNum == in_msg.instSeqNum);
           assert(tbe.atomicGroupsPending > 0);
           if (tbe.atomicGroupsPending == 1) {
             trigger(Event:AtomicAckLast, in_msg.addr, cache_entry, tbe);
@@ -346,7 +350,7 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
                    in_msg.Type == RubyRequestType:ATOMIC_NO_RETURN) {
           if (is_valid(tbe) &&
               getState(tbe, cache_entry, in_msg.LineAddress) == State:A &&
-              tbe.atomicInstSeqNum == in_msg.instSeqNum) {
+              (atomic_multi_inst || tbe.atomicInstSeqNum == in_msg.instSeqNum)) {
             trigger(Event:AtomicContinue, in_msg.LineAddress, cache_entry, tbe);
           } else {
             trigger(Event:Atomic, in_msg.LineAddress, cache_entry, tbe);
@@ -632,7 +636,12 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
       assert(in_msg.atomicGroupCount > 0 && in_msg.atomicGroupCount <= 64);
       tbe.atomicInstSeqNum := in_msg.instSeqNum;
       tbe.atomicGroupCount := in_msg.atomicGroupCount;
-      tbe.atomicGroupsPending := in_msg.atomicGroupCount;
+      if (atomic_multi_inst) {
+        // Counted per forwarded group (ai) and per ack (ad).
+        tbe.atomicGroupsPending := 0;
+      } else {
+        tbe.atomicGroupsPending := in_msg.atomicGroupCount;
+      }
       tbe.atomicGroupsIssued := 0;
       tbe.lastAtomicGroupId := -1;
     }
@@ -641,11 +650,16 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
   action(ai_countAtomicIssue, "ai", desc="track a forwarded atomic group") {
     peek(mandatoryQueue_in, RubyRequest) {
       assert(is_valid(tbe));
-      assert(tbe.atomicInstSeqNum == in_msg.instSeqNum);
-      assert(tbe.atomicGroupCount == in_msg.atomicGroupCount);
-      assert(tbe.atomicGroupsIssued < tbe.atomicGroupCount);
-      assert(in_msg.atomicGroupId > tbe.lastAtomicGroupId);
-      assert(in_msg.atomicGroupId < 64);
+      assert(in_msg.atomicGroupId >= 0 && in_msg.atomicGroupId < 64);
+      if (atomic_multi_inst) {
+        // Groups of several instructions may be outstanding on this line.
+        tbe.atomicGroupsPending := tbe.atomicGroupsPending + 1;
+      } else {
+        assert(tbe.atomicInstSeqNum == in_msg.instSeqNum);
+        assert(tbe.atomicGroupCount == in_msg.atomicGroupCount);
+        assert(tbe.atomicGroupsIssued < tbe.atomicGroupCount);
+        assert(in_msg.atomicGroupId > tbe.lastAtomicGroupId);
+      }
       tbe.lastAtomicGroupId := in_msg.atomicGroupId;
       tbe.atomicGroupsIssued := tbe.atomicGroupsIssued + 1;
     }
@@ -654,16 +668,18 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
   action(ad_atomicDone, "ad", desc="complete one atomic group") {
     peek(responseToTCP_in, ResponseMsg) {
       assert(is_valid(tbe));
-      assert(tbe.atomicInstSeqNum == in_msg.instSeqNum);
       assert(tbe.atomicGroupsPending > 0);
-      assert(tbe.atomicGroupCount - tbe.atomicGroupsPending <
-             tbe.atomicGroupsIssued);
+      if (atomic_multi_inst == false) {
+        assert(tbe.atomicInstSeqNum == in_msg.instSeqNum);
+        assert(tbe.atomicGroupCount - tbe.atomicGroupsPending <
+               tbe.atomicGroupsIssued);
+      }
       DataBlock tmp := in_msg.DataBlk;
       coalescer.atomicCallback(address, MachineType:L1Cache, tmp,
                                in_msg.instSeqNum,
                                in_msg.atomicGroupId);
       tbe.atomicGroupsPending := tbe.atomicGroupsPending - 1;
-      if (tbe.atomicGroupsPending == 0) {
+      if (tbe.atomicGroupsPending == 0 && atomic_multi_inst == false) {
         assert(tbe.atomicGroupsIssued == tbe.atomicGroupCount);
       }
     }

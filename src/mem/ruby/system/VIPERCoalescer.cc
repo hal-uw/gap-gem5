@@ -62,6 +62,7 @@ VIPERCoalescer::VIPERCoalescer(const Params &p)
     : GPUCoalescer(p),
       m_atomic_lane_grouping(p.atomic_lane_grouping),
       m_atomic_distinct_word_blocks(p.atomic_distinct_word_blocks),
+      m_atomic_same_line_pipelining(p.atomic_same_line_pipelining),
       m_cache_inv_pkt(nullptr),
       m_num_pending_invs(0)
 {
@@ -234,8 +235,15 @@ VIPERCoalescer::coalescePackets(PerInstPackets &packets)
         request->setIssueTime(curCycle());
         auto &queue = coalescedTable[line];
         // The line's first instruction is eligible to issue as a batch.
-        // Later instructions remain queued until that batch completes.
-        if (queue.empty()) {
+        // Later instructions remain queued until that batch completes,
+        // unless same-line pipelining lets an atomic instruction go out
+        // behind earlier atomics (never behind a load or store).
+        const bool only_atomics_ahead = std::all_of(
+            queue.begin(), queue.end(), [](CoalescedRequest *r) {
+                return r->getFirstPkt()->isAtomicOp();
+            });
+        if (queue.empty() ||
+            (m_atomic_same_line_pipelining && only_atomics_ahead)) {
             coalescedReqs[seq_num].push_back(request);
         }
         queue.push_back(request);
@@ -253,6 +261,35 @@ VIPERCoalescer::issueReadyRequests(Addr address)
         GPUCoalescer::issueReadyRequests(address);
         return;
     }
+    if (m_atomic_same_line_pipelining) {
+        // Issue every not-yet-issued atomic instruction up to the first
+        // load or store; each instruction's groups for this line still go
+        // out together.
+        auto it = queue.begin();
+        while (it != queue.end() && (*it)->getFirstPkt()->isAtomicOp()) {
+            const auto seq = (*it)->getSeqNum();
+            const unsigned groups = (*it)->getGroupCount();
+            unsigned count = 0, issued_before = 0;
+            for (; it != queue.end() && (*it)->getSeqNum() == seq; ++it) {
+                assert((*it)->getFirstPkt()->isAtomicOp());
+                assert((*it)->getGroupCount() == groups);
+                if ((*it)->isIssued()) {
+                    ++issued_before;
+                } else {
+                    (*it)->markIssued();
+                    issueRequest(*it);
+                }
+                ++count;
+            }
+            // A partly completed instruction has fewer entries left, but
+            // all of them were issued together.
+            fatal_if(issued_before == 0 && count != groups,
+                     "Atomic batch for %#x has %d requests, expected %d",
+                     address, count, groups);
+        }
+        return;
+    }
+
     if (head->isIssued()) {
         return;
     }

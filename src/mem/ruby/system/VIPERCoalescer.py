@@ -50,3 +50,10 @@ class VIPERCoalescer(RubyGPUCoalescer):
         "instruction share a word, make one request per 64-byte block "
         "(MI300X unit-stride case) instead of the per-quad grouping",
     )
+    atomic_same_line_pipelining = Param.Bool(
+        False,
+        "With atomic_lane_grouping: issue an atomic instruction's requests "
+        "while earlier atomic instructions to the same line are still in "
+        "flight (never past a queued load or store). Needs the TCP's "
+        "atomic_multi_inst",
+    )
