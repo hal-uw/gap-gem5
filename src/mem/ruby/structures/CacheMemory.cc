@@ -593,6 +593,11 @@ CacheMemoryStats::CacheMemoryStats(statistics::Group *parent)
       ADD_STAT(numDataArrayStalls, "Number of stalls caused by data array"),
       ADD_STAT(numAtomicALUOperations, "Number of atomic ALU operations"),
       ADD_STAT(numAtomicALUArrayStalls, "Number of stalls caused by atomic ALU array"),
+      ADD_STAT(atomicALUQueueOps, "Atomics placed in the atomic ALU queue"),
+      ADD_STAT(atomicALUQueueWaitTicks,
+               "Total ticks atomics waited in the atomic ALU queue"),
+      ADD_STAT(atomicALUQueueMaxWaitTicks,
+               "Longest wait in the atomic ALU queue (ticks)"),
       ADD_STAT(htmTransCommitReadSet, "Read set size of a committed "
                                       "transaction"),
       ADD_STAT(htmTransCommitWriteSet, "Write set size of a committed "
@@ -632,6 +637,13 @@ CacheMemoryStats::CacheMemoryStats(statistics::Group *parent)
         .flags(statistics::nozero);
 
     numAtomicALUArrayStalls
+        .flags(statistics::nozero);
+
+    atomicALUQueueOps
+        .flags(statistics::nozero);
+    atomicALUQueueWaitTicks
+        .flags(statistics::nozero);
+    atomicALUQueueMaxWaitTicks
         .flags(statistics::nozero);
 
     htmTransCommitReadSet
@@ -739,8 +751,18 @@ CacheMemory::atomicALUQueueDelay(Addr addr, const WriteMask &mask)
             last = i;
         }
     }
-    return atomicALUArray.queueAccess(line + (first / g) * g,
-                                      line + (last / g + 1) * g, g);
+    return recordAtomicQueueWait(atomicALUArray.queueAccess(
+        line + (first / g) * g, line + (last / g + 1) * g, g));
+}
+
+Tick
+CacheMemory::recordAtomicQueueWait(Tick wait)
+{
+    cacheMemoryStats.atomicALUQueueOps++;
+    cacheMemoryStats.atomicALUQueueWaitTicks += wait;
+    if (wait > cacheMemoryStats.atomicALUQueueMaxWaitTicks.value())
+        cacheMemoryStats.atomicALUQueueMaxWaitTicks = wait;
+    return wait;
 }
 
 Tick
@@ -754,7 +776,8 @@ CacheMemory::atomicALUQueueDelayLine(Addr addr)
     const Addr g = (m_atomic_alu_block_bytes > 0 &&
                     m_atomic_alu_block_bytes < m_block_size)
                    ? m_atomic_alu_block_bytes : m_block_size;
-    return atomicALUArray.queueAccess(line, line + m_block_size, g);
+    return recordAtomicQueueWait(
+        atomicALUArray.queueAccess(line, line + m_block_size, g));
 }
 
 bool

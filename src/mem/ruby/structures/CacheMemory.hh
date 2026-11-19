@@ -206,6 +206,7 @@ class CacheMemory : public SimObject
     ALUFreeListArray atomicALUArray;
     bool m_atomic_alu_queue;
     int m_atomic_alu_block_bytes;
+    Tick recordAtomicQueueWait(Tick wait);
 
     int m_cache_size;
     int m_cache_num_sets;
@@ -255,6 +256,11 @@ class CacheMemory : public SimObject
 
           statistics::Scalar numAtomicALUOperations;
           statistics::Scalar numAtomicALUArrayStalls;
+
+          // Atomic ALU service queue (atomicALUQueue)
+          statistics::Scalar atomicALUQueueOps;
+          statistics::Scalar atomicALUQueueWaitTicks;
+          statistics::Scalar atomicALUQueueMaxWaitTicks;
 
           // hardware transactional memory
           statistics::Histogram htmTransCommitReadSet;

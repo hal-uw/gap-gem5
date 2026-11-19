@@ -31,6 +31,7 @@
 #define __MEM_RUBY_STRUCTURES_ALUFREELISTARRAY_HH__
 
 #include <deque>
+#include <map>
 #include <unordered_map>
 #include <vector>
 
@@ -71,15 +72,18 @@ class ALUFreeListArray
     std::deque<AccessRecord> busyALUs;
     unsigned int occupiedALUs;
 
-    // Service-queue model (queueAccess): each block with booked atomics has
-    // a busy run [start, end) of back-to-back atomics; a block is served by
-    // one ALU at a time.
-    struct BusyRun
+    // Service-queue model (queueAccess). Each of the numALUs ALUs keeps a
+    // timeline: the end of its last booking (tail) and the idle gaps of at
+    // least one service time it left before that (start -> end). An atomic
+    // runs on one ALU, so at most numALUs run at once. A block serves one
+    // atomic at a time: blockFree is when its last booked atomic ends.
+    struct ALUTimeline
     {
-        Tick start;
-        Tick end;
+        Tick tail = 0;
+        std::map<Tick, Tick> gaps;
     };
-    std::unordered_map<Addr, BusyRun> blockBusy;
+    std::vector<ALUTimeline> alus;
+    std::unordered_map<Addr, Tick> blockFree;
   public:
     ALUFreeListArray(unsigned int num_ALUs, Tick access_latency);
 
