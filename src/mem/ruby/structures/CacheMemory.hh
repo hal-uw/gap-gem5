@@ -160,7 +160,8 @@ class CacheMemory : public SimObject
     // atomic's response. The atomic occupies the bytes its mask writes,
     // rounded out to atomicALUBlockBytes (the whole line if 0, if the mask is
     // empty, or for atomicALUQueueDelayLine). Both return 0 when
-    // atomicALUQueue is off.
+    // atomicALUQueue is off. The blocks stay busy for the full service time;
+    // the ALU is held for atomicALUOccupancy of it, by written dwords.
     Tick atomicALUQueueDelay(Addr addr, const WriteMask &mask);
     Tick atomicALUQueueDelayLine(Addr addr);
 
@@ -206,6 +207,9 @@ class CacheMemory : public SimObject
     ALUFreeListArray atomicALUArray;
     bool m_atomic_alu_queue;
     int m_atomic_alu_block_bytes;
+    // atomicALUOccupancy at 1, 2, 4, 8, 16 dwords; empty means 1.0
+    std::vector<double> m_atomic_alu_occupancy;
+    double atomicALUOccupancyFraction(int dwords) const;
     Tick recordAtomicQueueWait(Tick wait);
 
     int m_cache_size;
@@ -261,6 +265,7 @@ class CacheMemory : public SimObject
           statistics::Scalar atomicALUQueueOps;
           statistics::Scalar atomicALUQueueWaitTicks;
           statistics::Scalar atomicALUQueueMaxWaitTicks;
+          statistics::Scalar atomicALUQueueDwords;
 
           // hardware transactional memory
           statistics::Histogram htmTransCommitReadSet;

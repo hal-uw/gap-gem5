@@ -30,6 +30,7 @@
 #include "mem/ruby/structures/ALUFreeListArray.hh"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 
 #include "base/intmath.hh"
@@ -115,15 +116,23 @@ void ALUFreeListArray::reserve(Addr addr)
     occupiedALUs++;
 }
 
-Tick ALUFreeListArray::queueAccess(Addr start, Addr end, Addr block_bytes)
+Tick ALUFreeListArray::queueAccess(Addr start, Addr end, Addr block_bytes,
+                                   double occupancy)
 {
     if (accessLatency == 0)
         return 0;
     assert(start < end && block_bytes > 0);
     assert(start % block_bytes == 0 && end % block_bytes == 0);
+    occupancy = std::clamp(occupancy, minOccupancy, 1.0);
 
     const Tick now = curTick();
+    // The blocks are busy for service; the ALU for alu_service. Kept gaps
+    // hold at least the shortest possible booking (keep).
     const Tick service = (accessLatency - 1) * clockPeriod;
+    const Tick alu_service =
+        std::max<Tick>(1, std::llround(occupancy * double(service)));
+    const Tick keep =
+        std::max<Tick>(1, std::llround(minOccupancy * double(service)));
 
     if (alus.size() != numALUs)
         alus.assign(numALUs, ALUTimeline());
@@ -142,9 +151,9 @@ Tick ALUFreeListArray::queueAccess(Addr start, Addr end, Addr block_bytes)
             ready = std::max(ready, it->second);
     }
 
-    // Earliest start at or after ready on any ALU: a gap that still holds a
-    // whole service time from ready, the next gap (every kept gap is at
-    // least one service time long), or the ALU's tail.
+    // Earliest start at or after ready on any ALU: the first idle gap (in
+    // start order, from the one holding ready) that still fits alu_service
+    // from max(gap start, ready), or else the ALU's tail.
     Tick begin = MaxTick;
     unsigned best = 0;
     auto best_gap = alus[0].gaps.end();
@@ -154,17 +163,16 @@ Tick ALUFreeListArray::queueAccess(Addr start, Addr end, Addr block_bytes)
             alu.gaps.erase(alu.gaps.begin());
         Tick p = std::max(ready, alu.tail);
         auto gap = alu.gaps.end();
-        auto next = alu.gaps.upper_bound(ready);
-        if (next != alu.gaps.begin()) {
-            auto cur = std::prev(next);         // starts at or before ready
-            if (cur->second >= ready + service && ready < p) {
-                p = ready;
-                gap = cur;
+        auto it = alu.gaps.upper_bound(ready);
+        if (it != alu.gaps.begin())
+            --it;                               // starts at or before ready
+        for (; it != alu.gaps.end() && it->first < p; ++it) {
+            const Tick s = std::max(it->first, ready);
+            if (s + alu_service <= it->second) {
+                p = s;
+                gap = it;
+                break;
             }
-        }
-        if (next != alu.gaps.end() && next->first < p) {
-            p = next->first;
-            gap = next;
         }
         if (p < begin) {
             begin = p;
@@ -173,27 +181,29 @@ Tick ALUFreeListArray::queueAccess(Addr start, Addr end, Addr block_bytes)
         }
     }
 
-    // Book it on that ALU, keeping the idle parts that can still hold one.
+    // Book it on that ALU, keeping the idle parts that can still hold the
+    // shortest booking.
     auto &alu = alus[best];
-    const Tick finish = begin + service;
+    const Tick alu_finish = begin + alu_service;
     if (best_gap == alu.gaps.end()) {
         assert(begin >= alu.tail);
-        if (begin - alu.tail >= service)
+        if (begin - alu.tail >= keep)
             alu.gaps.emplace(alu.tail, begin);
-        alu.tail = finish;
+        alu.tail = alu_finish;
     } else {
         const Tick gap_start = best_gap->first, gap_end = best_gap->second;
-        assert(gap_start <= begin && finish <= gap_end);
+        assert(gap_start <= begin && alu_finish <= gap_end);
         alu.gaps.erase(best_gap);
-        if (begin - gap_start >= service)
+        if (begin - gap_start >= keep)
             alu.gaps.emplace(gap_start, begin);
-        if (gap_end - finish >= service)
-            alu.gaps.emplace(finish, gap_end);
+        if (gap_end - alu_finish >= keep)
+            alu.gaps.emplace(alu_finish, gap_end);
     }
     for (Addr b = start; b < end; b += block_bytes)
-        blockFree[b] = finish;
+        blockFree[b] = begin + service;
     DPRINTF(AtomicALUQueue, "this %p block %#x..%#x wait %llu alu %d "
-            "service %llu\n", this, start, end, begin - now, best, service);
+            "service %llu alu_service %llu\n", this, start, end, begin - now,
+            best, service, alu_service);
     return begin - now;
 }
 

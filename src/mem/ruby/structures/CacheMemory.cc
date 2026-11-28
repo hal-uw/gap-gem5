@@ -41,6 +41,8 @@
 
 #include "mem/ruby/structures/CacheMemory.hh"
 
+#include <algorithm>
+
 #include "base/intmath.hh"
 #include "base/logging.hh"
 #include "debug/HtmMem.hh"
@@ -74,8 +76,19 @@ CacheMemory::CacheMemory(const Params &p)
     atomicALUArray(p.atomicALUs, p.atomicLatency),
     m_atomic_alu_queue(p.atomicALUQueue),
     m_atomic_alu_block_bytes(p.atomicALUBlockBytes),
+    m_atomic_alu_occupancy(p.atomicALUOccupancy),
     cacheMemoryStats(this)
 {
+    fatal_if(!m_atomic_alu_occupancy.empty() &&
+             m_atomic_alu_occupancy.size() != 5,
+             "atomicALUOccupancy needs 5 values (1, 2, 4, 8, 16 dwords)");
+    double min_occupancy = 1.0;
+    for (double f : m_atomic_alu_occupancy) {
+        fatal_if(f <= 0.0 || f > 1.0,
+                 "atomicALUOccupancy values must be in (0, 1]");
+        min_occupancy = std::min(min_occupancy, f);
+    }
+    atomicALUArray.setMinOccupancy(min_occupancy);
     m_cache_size = p.size;
     m_cache_assoc = p.assoc;
     m_replacementPolicy_ptr = p.replacement_policy;
@@ -598,6 +611,9 @@ CacheMemoryStats::CacheMemoryStats(statistics::Group *parent)
                "Total ticks atomics waited in the atomic ALU queue"),
       ADD_STAT(atomicALUQueueMaxWaitTicks,
                "Longest wait in the atomic ALU queue (ticks)"),
+      ADD_STAT(atomicALUQueueDwords,
+               "Dwords written by atomics in the atomic ALU queue (line-wide "
+               "miss-path atomics not counted)"),
       ADD_STAT(htmTransCommitReadSet, "Read set size of a committed "
                                       "transaction"),
       ADD_STAT(htmTransCommitWriteSet, "Write set size of a committed "
@@ -644,6 +660,8 @@ CacheMemoryStats::CacheMemoryStats(statistics::Group *parent)
     atomicALUQueueWaitTicks
         .flags(statistics::nozero);
     atomicALUQueueMaxWaitTicks
+        .flags(statistics::nozero);
+    atomicALUQueueDwords
         .flags(statistics::nozero);
 
     htmTransCommitReadSet
@@ -746,13 +764,37 @@ CacheMemory::atomicALUQueueDelay(Addr addr, const WriteMask &mask)
         return atomicALUQueueDelayLine(addr);
     }
     int last = first;
+    int dwords = 0;
     for (int i = first; i < m_block_size; ++i) {
         if (mask.test(i)) {
+            if (i / 4 != last / 4 || i == first) {
+                ++dwords;       // first written byte of a new 4-byte word
+            }
             last = i;
         }
     }
+    cacheMemoryStats.atomicALUQueueDwords += dwords;
     return recordAtomicQueueWait(atomicALUArray.queueAccess(
-        line + (first / g) * g, line + (last / g + 1) * g, g));
+        line + (first / g) * g, line + (last / g + 1) * g, g,
+        atomicALUOccupancyFraction(dwords)));
+}
+
+double
+CacheMemory::atomicALUOccupancyFraction(int dwords) const
+{
+    if (m_atomic_alu_occupancy.empty() || dwords >= 16) {
+        return m_atomic_alu_occupancy.empty() ? 1.0
+                                              : m_atomic_alu_occupancy[4];
+    }
+    if (dwords <= 1) {
+        return m_atomic_alu_occupancy[0];
+    }
+    // Points at 1, 2, 4, 8, 16 dwords; linear in between.
+    int k = floorLog2(dwords);              // dwords in [2^k, 2^(k+1))
+    const double lo = m_atomic_alu_occupancy[k];
+    const double hi = m_atomic_alu_occupancy[k + 1];
+    const double x = double(dwords - (1 << k)) / double(1 << k);
+    return lo + (hi - lo) * x;
 }
 
 Tick

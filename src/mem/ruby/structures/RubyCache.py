@@ -78,6 +78,13 @@ class RubyCache(SimObject):
         "With atomicALUQueue: bytes an atomic keeps busy, its written bytes "
         "rounded out to this size; 0 or the line size: the whole line",
     )
+    atomicALUOccupancy = VectorParam.Float(
+        [],
+        "With atomicALUQueue: how long an atomic holds an ALU, as a fraction "
+        "of the (atomicLatency - 1)-cycle service time, given for 1, 2, 4, 8 "
+        "and 16 written dwords (interpolated in between, the 16-dword value "
+        "above). Its blocks stay busy for the full service time. Empty: 1.0",
+    )
 
     dataArrayBanks = Param.Int(1, "Number of banks for the data array")
     tagArrayBanks = Param.Int(1, "Number of banks for the tag array")
