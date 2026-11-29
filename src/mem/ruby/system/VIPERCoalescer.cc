@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <cassert>
 #include <map>
+#include <set>
 
 #include "base/logging.hh"
 #include "base/str.hh"
@@ -61,7 +62,6 @@ namespace ruby
 VIPERCoalescer::VIPERCoalescer(const Params &p)
     : GPUCoalescer(p),
       m_atomic_lane_grouping(p.atomic_lane_grouping),
-      m_atomic_distinct_word_blocks(p.atomic_distinct_word_blocks),
       m_atomic_same_line_pipelining(p.atomic_same_line_pipelining),
       m_cache_inv_pkt(nullptr),
       m_num_pending_invs(0)
@@ -73,11 +73,53 @@ VIPERCoalescer::~VIPERCoalescer()
 }
 
 VIPERCoalescer::AtomicCoalescingResult
-VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses,
-                                 bool distinct_word_blocks)
+VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses)
 {
     AtomicCoalescingResult result;
-    std::vector<unsigned> visit_order;   // active lanes, in quad visit order
+
+    // Active lanes in quad visit order: p selects a quad within a quarter,
+    // quarter a 16-lane quarter.
+    std::vector<unsigned> visit_order;
+    for (unsigned p = 0; p < 4; ++p) {
+        for (unsigned quarter = 0; quarter < 4; ++quarter) {
+            const unsigned quad = p + 4 * quarter;
+            for (unsigned lane = 4 * quad; lane < 4 * quad + 4; ++lane) {
+                if (addresses[lane]) {
+                    visit_order.push_back(lane);
+                }
+            }
+        }
+    }
+
+    // MI300X sends one request per 64-byte block when every active lane
+    // uses a different word (e.g. unit stride: 4 requests for 64 lanes of
+    // 4-byte words, 8 for 8-byte words), where the per-quad rule below
+    // gives up to 16.
+    std::vector<Addr> words;
+    for (unsigned lane : visit_order) {
+        words.push_back(*addresses[lane]);
+    }
+    std::sort(words.begin(), words.end());
+    if (std::adjacent_find(words.begin(), words.end()) == words.end()) {
+        std::map<Addr, size_t> index;   // block -> position in groups
+        std::set<std::pair<unsigned, Addr>> lookups;   // (quad, block)
+        for (unsigned lane : visit_order) {
+            const Addr block = *addresses[lane] & ~Addr(63);
+            lookups.insert({lane / 4, block});
+            auto it = index.find(block);
+            if (it == index.end()) {
+                it = index.emplace(block, result.groups.size()).first;
+                result.groups.push_back({block, lane / 4, {}});
+            }
+            result.groups[it->second].lanes.push_back(lane);
+        }
+        result.numLookups = lookups.size();
+        return result;
+    }
+
+    // Model A: quarter-interleaved quads, one lookup per copy of the most
+    // repeated word in each 64-byte block, joining only the previous
+    // request.
     // p selects a quad within a quarter; quarter selects a 16-lane quarter.
     for (unsigned p = 0; p < 4; ++p) {
         for (unsigned quarter = 0; quarter < 4; ++quarter) {
@@ -89,7 +131,6 @@ VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses,
                     const Addr addr = *addresses[lane];
                     assert(addr % 4 == 0);
                     blocks[addr & ~Addr(63)][addr].push_back(lane);
-                    visit_order.push_back(lane);
                 }
             }
 
@@ -132,31 +173,6 @@ VIPERCoalescer::groupAtomicLanes(const AtomicLaneAddresses &addresses,
         }
     }
 
-    if (distinct_word_blocks) {
-        // MI300X sends one request per 64-byte block when every active lane
-        // uses a different word (e.g. unit stride: 4 requests for 64 lanes
-        // of 4-byte words, 8 for 8-byte words), where the per-quad rule
-        // above gives up to 16.
-        std::vector<Addr> words;
-        for (unsigned lane : visit_order) {
-            words.push_back(*addresses[lane]);
-        }
-        std::sort(words.begin(), words.end());
-        if (std::adjacent_find(words.begin(), words.end()) == words.end()) {
-            std::vector<AtomicCoalescingGroup> per_block;
-            std::map<Addr, size_t> index;   // block -> position in per_block
-            for (unsigned lane : visit_order) {
-                const Addr block = *addresses[lane] & ~Addr(63);
-                auto it = index.find(block);
-                if (it == index.end()) {
-                    it = index.emplace(block, per_block.size()).first;
-                    per_block.push_back({block, lane / 4, {}});
-                }
-                per_block[it->second].lanes.push_back(lane);
-            }
-            result.groups = std::move(per_block);
-        }
-    }
     return result;
 }
 
@@ -207,7 +223,7 @@ VIPERCoalescer::coalescePackets(PerInstPackets &packets)
     }
 
     const auto grouping =
-        groupAtomicLanes(addresses, m_atomic_distinct_word_blocks);
+        groupAtomicLanes(addresses);
     const int num_groups = grouping.groups.size();
     fatal_if(num_groups > m_max_outstanding_requests,
              "Atomic instruction needs %d request slots, configured limit "
@@ -219,34 +235,19 @@ VIPERCoalescer::coalescePackets(PerInstPackets &packets)
     DPRINTF(GPUCoalescer, "Atomic inst %d: %d lanes, %d lookups, "
             "%d requests\n", seq_num, packets.size(), grouping.numLookups,
             num_groups);
-    std::map<Addr, unsigned> groups_per_line;
-    for (const auto &group : grouping.groups) {
-        ++groups_per_line[makeLineAddress(group.blockAddr)];
-    }
     for (unsigned id = 0; id < grouping.groups.size(); ++id) {
         const auto &group = grouping.groups[id];
         const Addr line = makeLineAddress(group.blockAddr);
-        auto *request = new CoalescedRequest(
-            seq_num, id, groups_per_line.at(line));
+        auto *request = new CoalescedRequest(seq_num, id);
         for (unsigned lane : group.lanes) {
             request->insertPacket(lane_packets[lane]);
         }
         request->setRubyType(type);
         request->setIssueTime(curCycle());
-        auto &queue = coalescedTable[line];
-        // The line's first instruction is eligible to issue as a batch.
-        // Later instructions remain queued until that batch completes,
-        // unless same-line pipelining lets an atomic instruction go out
-        // behind earlier atomics (never behind a load or store).
-        const bool only_atomics_ahead = std::all_of(
-            queue.begin(), queue.end(), [](CoalescedRequest *r) {
-                return r->getFirstPkt()->isAtomicOp();
-            });
-        if (queue.empty() ||
-            (m_atomic_same_line_pipelining && only_atomics_ahead)) {
-            coalescedReqs[seq_num].push_back(request);
-        }
-        queue.push_back(request);
+        // Queue it; issueReadyRequests (from completeIssue) decides whether
+        // it can go out now.
+        coalescedTable[line].push_back(request);
+        coalescedReqs[seq_num].push_back(request);
         ++m_outstanding_count;
     }
     packets.clear();
@@ -256,58 +257,27 @@ void
 VIPERCoalescer::issueReadyRequests(Addr address)
 {
     const auto &queue = coalescedTable.at(address);
-    auto *head = queue.front();
-    if (!m_atomic_lane_grouping || !head->getFirstPkt()->isAtomicOp()) {
+    if (!m_atomic_lane_grouping ||
+        !queue.front()->getFirstPkt()->isAtomicOp()) {
         GPUCoalescer::issueReadyRequests(address);
         return;
     }
-    if (m_atomic_same_line_pipelining) {
-        // Issue every not-yet-issued atomic instruction up to the first
-        // load or store; each instruction's groups for this line still go
-        // out together.
-        auto it = queue.begin();
-        while (it != queue.end() && (*it)->getFirstPkt()->isAtomicOp()) {
-            const auto seq = (*it)->getSeqNum();
-            const unsigned groups = (*it)->getGroupCount();
-            unsigned count = 0, issued_before = 0;
-            for (; it != queue.end() && (*it)->getSeqNum() == seq; ++it) {
-                assert((*it)->getFirstPkt()->isAtomicOp());
-                assert((*it)->getGroupCount() == groups);
-                if ((*it)->isIssued()) {
-                    ++issued_before;
-                } else {
-                    (*it)->markIssued();
-                    issueRequest(*it);
-                }
-                ++count;
+    // Issue the atomic instructions at the head of the line's queue, each
+    // with all its requests for this line: only the first one, or with
+    // same-line pipelining every one up to the first load or store.
+    auto it = queue.begin();
+    for (bool first = true;
+         it != queue.end() && (*it)->getFirstPkt()->isAtomicOp() &&
+         (first || m_atomic_same_line_pipelining);
+         first = false) {
+        const auto seq = (*it)->getSeqNum();
+        for (; it != queue.end() && (*it)->getSeqNum() == seq; ++it) {
+            if (!(*it)->isIssued()) {
+                (*it)->markIssued();
+                issueRequest(*it);
             }
-            // A partly completed instruction has fewer entries left, but
-            // all of them were issued together.
-            fatal_if(issued_before == 0 && count != groups,
-                     "Atomic batch for %#x has %d requests, expected %d",
-                     address, count, groups);
         }
-        return;
     }
-
-    if (head->isIssued()) {
-        return;
-    }
-
-    unsigned count = 0;
-    for (auto *request : queue) {
-        if (request->getSeqNum() != head->getSeqNum()) {
-            break;
-        }
-        assert(request->getFirstPkt()->isAtomicOp());
-        assert(request->getGroupCount() == head->getGroupCount());
-        request->markIssued();
-        issueRequest(request);
-        ++count;
-    }
-    fatal_if(count != head->getGroupCount(),
-             "Atomic batch for %#x has %d requests, expected %d", address,
-             count, head->getGroupCount());
 }
 
 // Places an uncoalesced packet in uncoalescedTable. If the packet is a
@@ -412,7 +382,6 @@ VIPERCoalescer::issueRequest(CoalescedRequest* crequest)
                               blockSize, accessMask,
                               dataBlock, atomicOps, crequest->getSeqNum());
         msg->m_atomicGroupId = crequest->getGroupId();
-        msg->m_atomicGroupCount = crequest->getGroupCount();
     } else {
         msg = std::make_shared<RubyRequest>(clockEdge(), blockSize,
                               m_ruby_system, pkt->getAddr(), pkt->getSize(),

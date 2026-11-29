@@ -155,13 +155,13 @@ class CacheMemory : public SimObject
     bool checkResourceAvailable(CacheResourceType res, Addr addr);
     void recordRequestType(CacheRequestType requestType, Addr addr);
 
-    // Atomic ALU as a service queue (atomicALUQueue): the AtomicALUArray
-    // resource never stalls; instead the protocol adds this wait to the
-    // atomic's response. The atomic occupies the bytes its mask writes,
-    // rounded out to atomicALUBlockBytes (the whole line if 0, if the mask is
-    // empty, or for atomicALUQueueDelayLine). Both return 0 when
-    // atomicALUQueue is off. The blocks stay busy for the full service time;
-    // the ALU is held for atomicALUOccupancy of it, by written dwords.
+    // Atomic ALU as a service queue (atomicALUBlockBytes > 0): the
+    // AtomicALUArray resource never stalls; instead the protocol adds this
+    // wait to the atomic's response. The atomic occupies the bytes its mask
+    // writes, rounded out to atomicALUBlockBytes (the whole line if the mask
+    // is empty, or for atomicALUQueueDelayLine). Both return 0 in the stall
+    // model. The blocks stay busy for the full service time; the ALU is held
+    // for atomicALUOccupancy of it, by written dwords.
     Tick atomicALUQueueDelay(Addr addr, const WriteMask &mask);
     Tick atomicALUQueueDelayLine(Addr addr);
 
@@ -205,7 +205,7 @@ class CacheMemory : public SimObject
     BankedArray dataArray;
     BankedArray tagArray;
     ALUFreeListArray atomicALUArray;
-    bool m_atomic_alu_queue;
+    bool m_atomic_alu_queue;    // atomicALUBlockBytes > 0
     int m_atomic_alu_block_bytes;
     // atomicALUOccupancy at 1, 2, 4, 8, 16 dwords; empty means 1.0
     std::vector<double> m_atomic_alu_occupancy;
@@ -261,7 +261,7 @@ class CacheMemory : public SimObject
           statistics::Scalar numAtomicALUOperations;
           statistics::Scalar numAtomicALUArrayStalls;
 
-          // Atomic ALU service queue (atomicALUQueue)
+          // Atomic ALU service queue (atomicALUBlockBytes > 0)
           statistics::Scalar atomicALUQueueOps;
           statistics::Scalar atomicALUQueueWaitTicks;
           statistics::Scalar atomicALUQueueMaxWaitTicks;

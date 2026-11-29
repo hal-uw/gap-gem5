@@ -140,7 +140,6 @@ structure(CPURequestMsg, desc="...", interface="Message") {
   int wfid,                         default="0", desc="wavefront id";
   uint64_t instSeqNum,              desc="instruction sequence number";
   int atomicGroupId, default="-1", desc="Atomic group within instruction";
-  int atomicGroupCount, default="1", desc="Atomic groups for this line";
   bool NoWriteConflict,             default="true", desc="write collided with CAB entry";
   int ProgramCounter,               desc="PC that accesses to this block";
 

@@ -41,19 +41,14 @@ class VIPERCoalescer(RubyGPUCoalescer):
     max_wb_per_cycle = Param.Int(32, "max writebacks per cycle")
     atomic_lane_grouping = Param.Bool(
         False,
-        "Group atomic lanes into 64-byte requests and issue each line's "
-        "instruction groups together",
-    )
-    atomic_distinct_word_blocks = Param.Bool(
-        False,
-        "With atomic_lane_grouping: when no two active lanes of an atomic "
-        "instruction share a word, make one request per 64-byte block "
-        "(MI300X unit-stride case) instead of the per-quad grouping",
+        "MI300X atomic coalescing: group an atomic instruction's lanes into "
+        "64-byte requests (one per 64-byte block when no two active lanes "
+        "share a word, otherwise per-quad grouping) and issue each line's "
+        "requests of an instruction together",
     )
     atomic_same_line_pipelining = Param.Bool(
         False,
         "With atomic_lane_grouping: issue an atomic instruction's requests "
         "while earlier atomic instructions to the same line are still in "
-        "flight (never past a queued load or store). Needs the TCP's "
-        "atomic_multi_inst",
+        "flight (never past a queued load or store)",
     )

@@ -109,9 +109,8 @@ class UncoalescedTable
 class CoalescedRequest
 {
   public:
-    CoalescedRequest(uint64_t _seqNum, unsigned _groupId = 0,
-                     unsigned _groupCount = 1)
-        : seqNum(_seqNum), groupId(_groupId), groupCount(_groupCount),
+    CoalescedRequest(uint64_t _seqNum, unsigned _groupId = 0)
+        : seqNum(_seqNum), groupId(_groupId),
           issueTime(Cycles(0)), rubyType(RubyRequestType_NULL)
     {}
     ~CoalescedRequest() {}
@@ -123,7 +122,6 @@ class CoalescedRequest
 
     uint64_t getSeqNum() const { return seqNum; }
     unsigned getGroupId() const { return groupId; }
-    unsigned getGroupCount() const { return groupCount; }
     bool isIssued() const { return issued; }
     void markIssued() { assert(!issued); issued = true; }
     PacketPtr getFirstPkt() const { return pkts[0]; }
@@ -134,7 +132,6 @@ class CoalescedRequest
   private:
     uint64_t seqNum;
     unsigned groupId;
-    unsigned groupCount; // Groups of this instruction for this Ruby line.
     bool issued = false;
     Cycles issueTime;
     RubyRequestType rubyType;

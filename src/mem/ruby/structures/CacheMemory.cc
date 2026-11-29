@@ -74,7 +74,7 @@ CacheMemory::CacheMemory(const Params &p)
     dataArray(p.dataArrayBanks, p.dataAccessLatency, p.start_index_bit),
     tagArray(p.tagArrayBanks, p.tagAccessLatency, p.start_index_bit),
     atomicALUArray(p.atomicALUs, p.atomicLatency),
-    m_atomic_alu_queue(p.atomicALUQueue),
+    m_atomic_alu_queue(p.atomicALUBlockBytes > 0),
     m_atomic_alu_block_bytes(p.atomicALUBlockBytes),
     m_atomic_alu_occupancy(p.atomicALUOccupancy),
     cacheMemoryStats(this)

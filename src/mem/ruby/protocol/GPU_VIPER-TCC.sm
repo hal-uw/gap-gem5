@@ -654,7 +654,8 @@ machine(MachineType:TCC, "TCC Cache")
   action(ar_sendAtomicResponse, "ar", desc="send Atomic Ack") {
     peek(coreRequestNetwork_in, CPURequestMsg) {
         // Wait for a free atomic ALU and 64 B block (0 unless the L2's
-        // atomicALUQueue is on; then the ALU resource never stalls).
+        // the L2's atomicALUBlockBytes is set; then the ALU resource never
+        // stalls).
         Cycles alu_wait := ticksToCycles(
             L2cache.atomicALUQueueDelay(address, in_msg.writeMask));
         enqueue(responseToCore_out, ResponseMsg, l2_response_latency + glc_atomic_latency + alu_wait, true) {

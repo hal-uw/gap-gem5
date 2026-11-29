@@ -185,6 +185,39 @@ class TCPCache(RubyCache):
             self.replacement_policy = ObjectList.rp_list.get(options.tcp_rp)()
 
 
+def _atomic_options(options):
+    """Check the MI300X atomic-model options (once) and return the parsed
+    --tcc-atomic-alu-occupancy table ([] if not given)."""
+    cached = getattr(options, "_atomic_alu_occupancy", None)
+    if cached is not None:
+        return cached
+    if getattr(options, "atomic_same_line_issue", False) and not getattr(
+        options, "atomic_coalescing", False
+    ):
+        m5.util.fatal("--atomic-same-line-issue needs --atomic-coalescing")
+    block_bytes = getattr(options, "tcc_parallel_atomics", 0)
+    if block_bytes < 0:
+        m5.util.fatal("--tcc-parallel-atomics must be 0 (off) or a byte count")
+    text = getattr(options, "tcc_atomic_alu_occupancy", "")
+    occupancy = []
+    if text:
+        if not block_bytes:
+            m5.util.fatal(
+                "--tcc-atomic-alu-occupancy needs --tcc-parallel-atomics"
+            )
+        try:
+            occupancy = [float(f) for f in text.split(",")]
+        except ValueError:
+            occupancy = []
+        if len(occupancy) != 5 or not all(0.0 < f <= 1.0 for f in occupancy):
+            m5.util.fatal(
+                "--tcc-atomic-alu-occupancy needs 5 comma-separated values "
+                f"in (0, 1] (1, 2, 4, 8, 16 dwords), got '{text}'"
+            )
+    options._atomic_alu_occupancy = occupancy
+    return occupancy
+
+
 class TCPCntrl(GPU_VIPER_TCP_Controller, CntrlBase):
     def create(self, options, ruby_system, system):
         self.version = self.versionCount()
@@ -214,6 +247,12 @@ class TCPCntrl(GPU_VIPER_TCP_Controller, CntrlBase):
         self.coalescer.max_coalesces_per_cycle = (
             options.max_coalesces_per_cycle
         )
+        _atomic_options(options)
+        if getattr(options, "atomic_coalescing", False):
+            self.coalescer.atomic_lane_grouping = True
+            self.coalescer.atomic_same_line_pipelining = getattr(
+                options, "atomic_same_line_issue", False
+            )
 
         self.sequencer = RubySequencer(ruby_system=ruby_system)
         self.sequencer.version = self.seqCount()
@@ -376,6 +415,12 @@ class TCC(RubyCache):
         else:
             self.atomicLatency = options.atomic_alu_latency
         self.atomicALUs = options.tcc_num_atomic_alus // options.num_tccs
+        occupancy = _atomic_options(options)
+        block_bytes = getattr(options, "tcc_parallel_atomics", 0)
+        if block_bytes:
+            self.atomicALUBlockBytes = block_bytes
+            if occupancy:
+                self.atomicALUOccupancy = occupancy
         if hasattr(options, "bw_scalor") and options.bw_scalor > 0:
             s = options.num_compute_units
             # tcc_size = s * 128
@@ -716,6 +761,40 @@ def define_options(parser):
         type=int,
         default=32,
         help="Number of atomic ALUs in the TCC",
+    )
+    parser.add_argument(
+        "--atomic-coalescing",
+        action="store_true",
+        default=False,
+        help="MI300X atomic coalescing in the CU coalescers: group an atomic "
+        "instruction's lanes into 64 B L2 requests (one per 64 B block when "
+        "all words differ, otherwise per-quad grouping)",
+    )
+    parser.add_argument(
+        "--atomic-same-line-issue",
+        action="store_true",
+        default=False,
+        help="With --atomic-coalescing: a CU may issue an atomic instruction "
+        "to a line while its earlier atomics to it are in flight (never past "
+        "a pending load or store)",
+    )
+    parser.add_argument(
+        "--tcc-parallel-atomics",
+        type=int,
+        default=0,
+        metavar="BYTES",
+        help="Model each TCC slice's atomic ALUs as a service queue in which "
+        "an atomic keeps only its BYTES-sized blocks busy (64 for MI300X); "
+        "0 keeps the stock stall model. No effect with --baseline-l2 or "
+        "--no-tcc-resource-stalls (no atomic ALU model at all)",
+    )
+    parser.add_argument(
+        "--tcc-atomic-alu-occupancy",
+        type=str,
+        default="",
+        help="With --tcc-parallel-atomics: comma-separated ALU holding time, "
+        "as a fraction of the atomic ALU service time, at 1,2,4,8,16 written "
+        "dwords (MI300X: 0.70,0.69,0.79,0.96,1.0); empty: 1.0 for all",
     )
     parser.add_argument(
         "--tcp-num-banks",

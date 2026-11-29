@@ -81,7 +81,6 @@ class RubyRequest : public Message
     uint64_t m_instSeqNum;
     // Nonnegative for a coalescer atomic group; -1 for other requests.
     int m_atomicGroupId = -1;
-    int m_atomicGroupCount = 1;
     bool m_htmFromTransaction;
     uint64_t m_htmTransactionUid;
     bool m_isTlbi;
