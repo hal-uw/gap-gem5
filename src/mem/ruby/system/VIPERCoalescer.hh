@@ -34,7 +34,9 @@
 
 #include <array>
 #include <iostream>
+#include <map>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include "mem/ruby/common/Address.hh"
@@ -109,6 +111,13 @@ class VIPERCoalescer : public GPUCoalescer
 
     const bool m_atomic_lane_grouping;
     const bool m_atomic_same_line_pipelining;
+    // Store requests per store_request_bytes block (0: per line)
+    const int m_store_request_bytes;
+    // Split stores: write-through acks still expected per (instruction,
+    // line); the line's write-complete packets go back on the last one.
+    std::map<std::pair<uint64_t, Addr>, int> m_storeAcksPending;
+
+    void coalesceStoreBlocks(PerInstPackets &packets);
 
     // current cache invalidation packet
     // nullptr if there is no active cache invalidation request

@@ -52,3 +52,9 @@ class VIPERCoalescer(RubyGPUCoalescer):
         "while earlier atomic instructions to the same line are still in "
         "flight (never past a queued load or store)",
     )
+    store_request_bytes = Param.Int(
+        0,
+        "Above 0: split each store instruction into one request per "
+        "store_request_bytes block it writes (MI300X: 64), issued together; "
+        "0: one request per cache line (stock)",
+    )

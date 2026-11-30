@@ -195,6 +195,11 @@ def _atomic_options(options):
         options, "atomic_coalescing", False
     ):
         m5.util.fatal("--atomic-same-line-issue needs --atomic-coalescing")
+    store_bytes = getattr(options, "tcp_store_request_bytes", 0)
+    if store_bytes < 0 or store_bytes & (store_bytes - 1):
+        m5.util.fatal(
+            "--tcp-store-request-bytes must be 0 (off) or a power of two"
+        )
     block_bytes = getattr(options, "tcc_parallel_atomics", 0)
     if block_bytes < 0:
         m5.util.fatal("--tcc-parallel-atomics must be 0 (off) or a byte count")
@@ -248,6 +253,9 @@ class TCPCntrl(GPU_VIPER_TCP_Controller, CntrlBase):
             options.max_coalesces_per_cycle
         )
         _atomic_options(options)
+        self.coalescer.store_request_bytes = getattr(
+            options, "tcp_store_request_bytes", 0
+        )
         if getattr(options, "atomic_coalescing", False):
             self.coalescer.atomic_lane_grouping = True
             self.coalescer.atomic_same_line_pipelining = getattr(
@@ -777,6 +785,15 @@ def define_options(parser):
         help="With --atomic-coalescing: a CU may issue an atomic instruction "
         "to a line while its earlier atomics to it are in flight (never past "
         "a pending load or store)",
+    )
+    parser.add_argument(
+        "--tcp-store-request-bytes",
+        type=int,
+        default=0,
+        metavar="BYTES",
+        help="Split each store instruction in the CU coalescers into one "
+        "request per BYTES-sized block it writes (64 for MI300X), issued "
+        "together; 0 keeps one request per cache line",
     )
     parser.add_argument(
         "--tcc-parallel-atomics",

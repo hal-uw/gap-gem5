@@ -63,9 +63,14 @@ VIPERCoalescer::VIPERCoalescer(const Params &p)
     : GPUCoalescer(p),
       m_atomic_lane_grouping(p.atomic_lane_grouping),
       m_atomic_same_line_pipelining(p.atomic_same_line_pipelining),
+      m_store_request_bytes(p.store_request_bytes),
       m_cache_inv_pkt(nullptr),
       m_num_pending_invs(0)
 {
+    fatal_if(m_store_request_bytes < 0 ||
+             (m_store_request_bytes & (m_store_request_bytes - 1)),
+             "store_request_bytes must be 0 or a power of two, not %d",
+             m_store_request_bytes);
 }
 
 VIPERCoalescer::~VIPERCoalescer()
@@ -182,9 +187,17 @@ VIPERCoalescer::coalescePackets(PerInstPackets &packets)
     if (packets.empty()) {
         return;
     }
+    const bool special = m_usingRubyTester ||
+        m_ruby_system->getWarmupEnabled() ||
+        m_ruby_system->getCooldownEnabled();
+    if (!special && m_store_request_bytes &&
+        m_store_request_bytes < (int)m_ruby_system->getBlockSizeBytes() &&
+        packets.front()->cmd == MemCmd::WriteReq) {
+        coalesceStoreBlocks(packets);
+        return;
+    }
     if (!m_atomic_lane_grouping || !packets.front()->isAtomicOp() ||
-        m_usingRubyTester || m_ruby_system->getWarmupEnabled() ||
-        m_ruby_system->getCooldownEnabled()) {
+        special) {
         GPUCoalescer::coalescePackets(packets);
         return;
     }
@@ -254,21 +267,84 @@ VIPERCoalescer::coalescePackets(PerInstPackets &packets)
 }
 
 void
+VIPERCoalescer::coalesceStoreBlocks(PerInstPackets &packets)
+{
+    const auto seq_num = packets.front()->req->getReqInstSeqNum();
+    // Wait until every lane's packet has arrived, then make one request per
+    // store_request_bytes block written (a packet goes to the block of its
+    // first byte), in ascending block order.
+    const int remaining = uncoalescedTable.getPacketsRemaining(seq_num);
+    assert(remaining >= 0);
+    fatal_if(packets.size() > static_cast<size_t>(remaining),
+             "Too many packets for store instruction %d", seq_num);
+    if (packets.size() != static_cast<size_t>(remaining)) {
+        return;
+    }
+    std::map<Addr, std::vector<PacketPtr>> blocks;
+    for (auto pkt : packets) {
+        fatal_if(pkt->cmd != MemCmd::WriteReq ||
+                 pkt->req->getReqInstSeqNum() != seq_num,
+                 "Store instruction %d mixes packet types", seq_num);
+        blocks[pkt->getAddr() & ~Addr(m_store_request_bytes - 1)]
+            .push_back(pkt);
+    }
+    const int num_requests = blocks.size();
+    fatal_if(num_requests > m_max_outstanding_requests,
+             "Store instruction needs %d request slots, configured limit "
+             "is %d", num_requests, m_max_outstanding_requests);
+    if (num_requests > m_max_outstanding_requests - m_outstanding_count) {
+        return;
+    }
+
+    DPRINTF(GPUCoalescer, "Store inst %d: %d lanes, %d requests\n",
+            seq_num, packets.size(), num_requests);
+    const auto type = getRequestType(packets.front());
+    unsigned id = 0;
+    for (auto &[block, pkts] : blocks) {
+        const Addr line = makeLineAddress(block);
+        auto *request = new CoalescedRequest(seq_num, id++);
+        for (auto pkt : pkts) {
+            request->insertPacket(pkt);
+        }
+        request->setRubyType(type);
+        request->setIssueTime(curCycle());
+        coalescedTable[line].push_back(request);
+        coalescedReqs[seq_num].push_back(request);
+        ++m_outstanding_count;
+        ++m_storeAcksPending[{seq_num, line}];
+
+        // Count it as a pending write, as GPUCoalescer::coalescePacket does.
+        auto *ss = safe_cast<RubyPort::SenderState *>(
+            pkts.front()->senderState);
+        pendingWriteInsts[seq_num].addPendingReq(
+            ss->port, m_usingRubyTester ? nullptr : getDynInst(pkts.front()),
+            m_usingRubyTester);
+    }
+    packets.clear();
+}
+
+void
 VIPERCoalescer::issueReadyRequests(Addr address)
 {
     const auto &queue = coalescedTable.at(address);
-    if (!m_atomic_lane_grouping ||
-        !queue.front()->getFirstPkt()->isAtomicOp()) {
+    const PacketPtr head = queue.front()->getFirstPkt();
+    const bool atomic_head = m_atomic_lane_grouping && head->isAtomicOp();
+    const bool store_head = m_store_request_bytes &&
+        m_store_request_bytes < (int)m_ruby_system->getBlockSizeBytes() &&
+        head->cmd == MemCmd::WriteReq;
+    if (!atomic_head && !store_head) {
         GPUCoalescer::issueReadyRequests(address);
         return;
     }
-    // Issue the atomic instructions at the head of the line's queue, each
-    // with all its requests for this line: only the first one, or with
-    // same-line pipelining every one up to the first load or store.
+    // Issue the instruction at the head of the line's queue with all its
+    // requests for this line (atomic groups or store blocks); with same-line
+    // atomic pipelining, also every later atomic instruction up to the first
+    // load or store.
     auto it = queue.begin();
     for (bool first = true;
-         it != queue.end() && (*it)->getFirstPkt()->isAtomicOp() &&
-         (first || m_atomic_same_line_pipelining);
+         it != queue.end() &&
+         (first || (atomic_head && m_atomic_same_line_pipelining &&
+                    (*it)->getFirstPkt()->isAtomicOp()));
          first = false) {
         const auto seq = (*it)->getSeqNum();
         for (; it != queue.end() && (*it)->getSeqNum() == seq; ++it) {
@@ -452,6 +528,16 @@ VIPERCoalescer::writeCompleteCallback(Addr addr, uint64_t instSeqNum)
 {
     DPRINTF(GPUCoalescer, "writeCompleteCallback: instSeqNum %d addr 0x%x\n",
             instSeqNum, addr);
+
+    // A split store sent several write-throughs for this line; answer the
+    // line's packets only when the last one is acknowledged.
+    auto acks = m_storeAcksPending.find({instSeqNum, addr});
+    if (acks != m_storeAcksPending.end()) {
+        if (--acks->second > 0) {
+            return;
+        }
+        m_storeAcksPending.erase(acks);
+    }
 
     auto key = instSeqNum;
     assert(m_writeCompletePktMap.count(key) == 1 &&
