@@ -37,6 +37,10 @@ machine(MachineType:TCC, "TCC Cache")
    Cycles l2_request_latency := 50;
    Cycles l2_response_latency := 20;
    Cycles glc_atomic_latency := 0;
+   // A cacheable read to a line whose fill is already in flight (IV) waits
+   // here and is replayed when the fill returns, instead of sending its own
+   // read to the directory (which serves same-address reads one at a time).
+   bool merge_pending_reads := "False";
 
   // From the TCPs or SQCs
   MessageBuffer * requestFromTCP, network="From", virtual_network="1", vnet_type="request";
@@ -58,6 +62,7 @@ machine(MachineType:TCC, "TCC Cache")
     // Requests coming from the Cores
     RdBlk,                  desc="RdBlk event";
     RdBypassEvict,          desc="Bypass L2 on reads. Evict if cache block already allocated";
+    RdBlkPending,           desc="Read to a line in IV, held until the fill returns (merge_pending_reads)";
     WrVicBlk,               desc="L1 Write Through";
     WrVicBlkBack,           desc="L1 Write Through(dirty cache)";
     WrVicBlkEvict,          desc="L1 Write Through(dirty cache) and evict";
@@ -426,6 +431,9 @@ machine(MachineType:TCC, "TCC Cache")
             // If SLC bit is set, the request needs to go directly to memory.
             // If a cache block already exists, then evict it.
             trigger(Event:RdBypassEvict, in_msg.addr, cache_entry, tbe);
+          } else if (merge_pending_reads &&
+                     getState(tbe, cache_entry, in_msg.addr) == State:IV) {
+            trigger(Event:RdBlkPending, in_msg.addr, cache_entry, tbe);
           } else {
             trigger(Event:RdBlk, in_msg.addr, cache_entry, tbe);
           }
@@ -1111,6 +1119,15 @@ machine(MachineType:TCC, "TCC Cache")
     t_allocateTBE;
     rd_requestData;
     p_popRequestQueue;
+  }
+
+  /*
+    merge_pending_reads: hold the read on the address; IV's only exit,
+    (IV, Data, V), wakes it and it replays as a hit in V with its own
+    requestor and GLC/SLC bits (nothing is merged into the TBE).
+   */
+  transition(IV, RdBlkPending) {
+    st_stallAndWaitRequest;
   }
 
   transition(I, RdBypassEvict) {TagArrayRead} {

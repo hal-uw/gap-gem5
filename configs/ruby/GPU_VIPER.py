@@ -796,6 +796,14 @@ def define_options(parser):
         "together; 0 keeps one request per cache line",
     )
     parser.add_argument(
+        "--tcc-merge-pending-reads",
+        action="store_true",
+        default=False,
+        help="A cacheable read that reaches a TCC line whose fill is in "
+        "flight waits for that fill and then hits, instead of sending its "
+        "own read to the directory",
+    )
+    parser.add_argument(
         "--tcc-parallel-atomics",
         type=int,
         default=0,
@@ -1356,6 +1364,9 @@ def construct_tccs(options, system, ruby_system, network):
         tcc_cntrl.l2_request_latency = options.gpu_to_dir_latency
         tcc_cntrl.l2_response_latency = options.TCC_latency
         tcc_cntrl.glc_atomic_latency = options.glc_atomic_latency
+        tcc_cntrl.merge_pending_reads = getattr(
+            options, "tcc_merge_pending_reads", False
+        )
         tcc_cntrl_nodes.append(tcc_cntrl)
         tcc_cntrl.WB = options.WB_L2
         tcc_cntrl.number_of_TBEs = 2560 * options.num_compute_units
