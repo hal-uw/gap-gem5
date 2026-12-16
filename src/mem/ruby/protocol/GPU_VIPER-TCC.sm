@@ -660,6 +660,7 @@ machine(MachineType:TCC, "TCC Cache")
           out_msg.Sender := machineID;
           out_msg.MessageSize := MessageSizeType:Response_Data;
           out_msg.instSeqNum := in_msg.instSeqNum;
+          out_msg.atomicGroupId := in_msg.atomicGroupId;
           out_msg.DataBlk := cache_entry.DataBlk;
           out_msg.isGLCSet := in_msg.isGLCSet;
           out_msg.isSLCSet := in_msg.isSLCSet;
@@ -677,6 +678,8 @@ machine(MachineType:TCC, "TCC Cache")
           out_msg.Sender := machineID;
           out_msg.MessageSize := in_msg.MessageSize;
           out_msg.DataBlk := cache_entry.DataBlk;
+          out_msg.instSeqNum := in_msg.instSeqNum;
+          out_msg.atomicGroupId := in_msg.atomicGroupId;
           out_msg.isGLCSet := tbe.isGLCSet;
           out_msg.isSLCSet := tbe.isSLCSet;
         }
@@ -693,6 +696,8 @@ machine(MachineType:TCC, "TCC Cache")
           out_msg.Sender := machineID;
           out_msg.MessageSize := in_msg.MessageSize;
           out_msg.DataBlk := in_msg.DataBlk;
+          out_msg.instSeqNum := in_msg.instSeqNum;
+          out_msg.atomicGroupId := in_msg.atomicGroupId;
           out_msg.isGLCSet := in_msg.isGLCSet;
           out_msg.isSLCSet := in_msg.isSLCSet;
         }
@@ -872,6 +877,8 @@ machine(MachineType:TCC, "TCC Cache")
         out_msg.Destination.add(mapAddressToMachine(address, MachineType:Directory));
         out_msg.MessageSize := MessageSizeType:Data;
         out_msg.Type := in_msg.Type;
+        out_msg.instSeqNum := in_msg.instSeqNum;
+        out_msg.atomicGroupId := in_msg.atomicGroupId;
         out_msg.Dirty := true;
         out_msg.writeMask.orMask(in_msg.writeMask);
         out_msg.isGLCSet := in_msg.isGLCSet;

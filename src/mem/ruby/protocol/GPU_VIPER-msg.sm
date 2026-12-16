@@ -60,7 +60,7 @@ structure (VIPERCoalescer, external = "yes") {
                      Cycles, Cycles, Cycles);
   void writeCallback(Addr, MachineType, DataBlock,
                      Cycles, Cycles, Cycles, bool);
-  void atomicCallback(Addr, MachineType, DataBlock);
+  void atomicCallback(Addr, MachineType, DataBlock, uint64_t, int);
   void invTCPCallback(Addr);
   void invTCCCallback(Addr);
   void writeCompleteCallback(Addr, uint64_t);

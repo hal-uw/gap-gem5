@@ -214,6 +214,9 @@ class TCPCntrl(GPU_VIPER_TCP_Controller, CntrlBase):
         self.coalescer.max_coalesces_per_cycle = (
             options.max_coalesces_per_cycle
         )
+        self.coalescer.atomic_lane_grouping = getattr(
+            options, "atomic_coalescing", False
+        )
 
         self.sequencer = RubySequencer(ruby_system=ruby_system)
         self.sequencer.version = self.seqCount()
@@ -716,6 +719,14 @@ def define_options(parser):
         type=int,
         default=32,
         help="Number of atomic ALUs in the TCC",
+    )
+    parser.add_argument(
+        "--atomic-coalescing",
+        action="store_true",
+        default=False,
+        help="MI300X atomic coalescing in the CU coalescers: group an atomic "
+        "instruction's lanes into 64 B L2 requests (one per 64 B block when "
+        "all words differ, otherwise per-quad grouping)",
     )
     parser.add_argument(
         "--tcp-num-banks",

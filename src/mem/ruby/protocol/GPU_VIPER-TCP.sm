@@ -68,6 +68,7 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
     Store,           desc="Store to L1 (L1 is dirty)";
     StoreThrough,    desc="Store directly to L2(L1 is clean)";
     Atomic,          desc="Atomic";
+    AtomicContinue,  desc="Another group of the active atomic instruction";
     Flush,           desc="Flush if dirty(wbL1 for Store Release)";
     Evict,           desc="Evict if clean(invL1 for Load Acquire)";
     // Mem sys initiated
@@ -78,6 +79,8 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
     // TCC initiated
     TCC_Ack,         desc="TCC Ack to Core Request";
     TCC_AckWB,       desc="TCC Ack for WB";
+    AtomicAck,       desc="Atomic group response, more groups remain";
+    AtomicAckLast,   desc="Final atomic group response for this line";
     // Disable L1 cache
     Bypass,          desc="Bypass the entire L1 cache";
  }
@@ -108,6 +111,7 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
     bool Shared,       desc="Victim hit by shared probe";
     bool isGLCSet,     desc="Bypass L1 Cache";
     bool isSLCSet,     desc="Bypass L1 and L2 Cache";
+    int atomicGroupsPending, default="0", desc="Atomic groups not yet acked";
    }
 
   structure(TBETable, external="yes") {
@@ -274,7 +278,18 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
         TBE tbe := TBEs.lookup(in_msg.addr);
         DPRINTF(RubySlicc, "In responseToTCP_in with %s\n", in_msg);
 
-        if (in_msg.Type == CoherenceResponseType:TDSysResp) {
+        if (in_msg.atomicGroupId >= 0) {
+          assert(in_msg.Type == CoherenceResponseType:TDSysResp ||
+                 in_msg.Type == CoherenceResponseType:TDSysWBAck ||
+                 in_msg.Type == CoherenceResponseType:NBSysWBAck);
+          assert(is_valid(tbe));
+          assert(tbe.atomicGroupsPending > 0);
+          if (tbe.atomicGroupsPending == 1) {
+            trigger(Event:AtomicAckLast, in_msg.addr, cache_entry, tbe);
+          } else {
+            trigger(Event:AtomicAck, in_msg.addr, cache_entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:TDSysResp) {
           if (disableL1 || in_msg.isGLCSet || in_msg.isSLCSet) {
               // If L1 is disabled or requests have GLC or SLC flag set,
               // then, the requests should not cache in the L1. The response
@@ -324,7 +339,15 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
         } else if (in_msg.Type == RubyRequestType:ATOMIC ||
                    in_msg.Type == RubyRequestType:ATOMIC_RETURN ||
                    in_msg.Type == RubyRequestType:ATOMIC_NO_RETURN) {
-          trigger(Event:Atomic, in_msg.LineAddress, cache_entry, tbe);
+          // While the line waits on atomics (A), more atomic groups go out
+          // and are counted: the coalescer only sends them here when that is
+          // allowed (the same instruction, or same-line pipelining).
+          if (is_valid(tbe) &&
+              getState(tbe, cache_entry, in_msg.LineAddress) == State:A) {
+            trigger(Event:AtomicContinue, in_msg.LineAddress, cache_entry, tbe);
+          } else {
+            trigger(Event:Atomic, in_msg.LineAddress, cache_entry, tbe);
+          }
         } else if (in_msg.Type == RubyRequestType:ST) {
           if(disableL1 || in_msg.isGLCSet || in_msg.isSLCSet) {
             // Write requests with GLC or SLC bit set, or when L1 is disabled,
@@ -391,17 +414,6 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
       }
       if(is_valid(cache_entry)) {
         unset_cache_entry();
-      }
-    }
-  }
-
-  action(wab_bypassDone, "wab", desc="bypass L1 of write access") {
-    peek(responseToTCP_in, ResponseMsg) {
-      DataBlock tmp := in_msg.DataBlk;
-      if (use_seq_not_coal) {
-        sequencer.writeCallback(address, tmp, false, MachineType:L1Cache);
-      } else {
-        coalescer.writeCallback(address, MachineType:L1Cache, tmp);
       }
     }
   }
@@ -506,6 +518,7 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
             out_msg.Type := CoherenceRequestType:AtomicNoReturn;
           }
           out_msg.instSeqNum := in_msg.instSeqNum;
+          out_msg.atomicGroupId := in_msg.atomicGroupId;
           out_msg.isGLCSet := in_msg.isGLCSet;
           out_msg.isSLCSet := in_msg.isSLCSet;
           out_msg.isNTSet := in_msg.isNTSet;
@@ -609,9 +622,28 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
     }
   }
 
-  action(ad_atomicDone, "ad", desc="atomic done") {
-    assert(is_valid(cache_entry));
-    coalescer.atomicCallback(address, MachineType:L1Cache, cache_entry.DataBlk);
+  action(ai_countAtomicIssue, "ai", desc="count a forwarded atomic group") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      assert(is_valid(tbe));
+      assert(in_msg.atomicGroupId >= 0 && in_msg.atomicGroupId < 64);
+      tbe.atomicGroupsPending := tbe.atomicGroupsPending + 1;
+    }
+  }
+
+  action(ad_atomicDone, "ad", desc="complete one atomic group") {
+    peek(responseToTCP_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      assert(tbe.atomicGroupsPending > 0);
+      DataBlock tmp := in_msg.DataBlk;
+      coalescer.atomicCallback(address, MachineType:L1Cache, tmp,
+                               in_msg.instSeqNum,
+                               in_msg.atomicGroupId);
+      tbe.atomicGroupsPending := tbe.atomicGroupsPending - 1;
+    }
+  }
+
+  action(e_missingAtomicIdentity, "eai", desc="reject untagged atomic data") {
+    error("Atomic data response lacks group identity");
   }
 
   action(s_storeDoneHit, "sdh", desc="local store done (hits in TCP)") {
@@ -799,6 +831,13 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
   transition({V, I}, Atomic, A) {TagArrayRead, TagArrayWrite} {
     t_allocateTBE;
     mru_updateMRU;
+    ai_countAtomicIssue;
+    at_atomicThrough;
+    p_popMandatoryQueue;
+  }
+
+  transition(A, AtomicContinue) {TagArrayRead} {
+    ai_countAtomicIssue;
     at_atomicThrough;
     p_popMandatoryQueue;
   }
@@ -833,20 +872,21 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
     pr_popResponseQueue;
   }
 
-  transition(A, Bypass, I){
-    d_deallocateTBE;
-    wab_bypassDone;
+  transition(A, AtomicAck) {
+    ad_atomicDone;
     pr_popResponseQueue;
   }
 
-  transition(A, TCC_Ack, I) {TagArrayRead, DataArrayRead, DataArrayWrite} {
-    a_allocate;
-    w_writeCache;
+  transition(A, AtomicAckLast, I) {TagArrayWrite} {
     ad_atomicDone;
     ic_invCache;
     wada_wakeUpAllDependentsAddr;
     d_deallocateTBE;
     pr_popResponseQueue;
+  }
+
+  transition(A, {TCC_Ack, Bypass}) {
+    e_missingAtomicIdentity;
   }
 
   transition(V, TCC_Ack, V) {TagArrayRead, DataArrayRead, DataArrayWrite} {
@@ -897,18 +937,8 @@ machine(MachineType:TCP, "GPU TCP (L1 Data Cache)")
   }
 
   // TCC_AckWB only snoops TBE
-  transition({V, I}, TCC_AckWB) {
+  transition({V, I, A}, TCC_AckWB) {
     wd_wtDone;
-    pr_popResponseQueue;
-  }
-
-  transition(A, TCC_AckWB, I) {TagArrayRead, DataArrayRead, DataArrayWrite} {
-    a_allocate;
-    w_writeCache;
-    ad_atomicDone;
-    ic_invCache;
-    wada_wakeUpAllDependentsAddr;
-    d_deallocateTBE;
     pr_popResponseQueue;
   }
 
