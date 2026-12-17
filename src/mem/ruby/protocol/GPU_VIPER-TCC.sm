@@ -148,6 +148,7 @@ machine(MachineType:TCC, "TCC Cache")
 
   // FUNCTION DEFINITIONS
   Tick clockEdge();
+  Cycles ticksToCycles(Tick t);
 
   Entry getCacheEntry(Addr addr), return_by_pointer="yes" {
     return static_cast(Entry, "pointer", L2cache.lookup(addr));
@@ -652,7 +653,11 @@ machine(MachineType:TCC, "TCC Cache")
 
   action(ar_sendAtomicResponse, "ar", desc="send Atomic Ack") {
     peek(coreRequestNetwork_in, CPURequestMsg) {
-        enqueue(responseToCore_out, ResponseMsg, l2_response_latency + glc_atomic_latency, true) {
+        // Wait for a free atomic ALU and block (0 unless the L2's
+        // atomicALUBlockBytes is set; the ALU resource then never stalls).
+        Cycles alu_wait := ticksToCycles(
+            L2cache.atomicALUQueueDelay(address, in_msg.writeMask));
+        enqueue(responseToCore_out, ResponseMsg, l2_response_latency + glc_atomic_latency + alu_wait, true) {
           out_msg.addr := address;
           out_msg.Type := CoherenceResponseType:TDSysResp;
           out_msg.Destination.clear();
@@ -671,7 +676,10 @@ machine(MachineType:TCC, "TCC Cache")
 
   action(baplr_sendBypassedAtomicPerformedLocallyResponse, "barplr", desc="send locally-performed bypassed Atomic Ack") {
     peek(responseFromNB_in, ResponseMsg) {
-        enqueue(responseToCore_out, ResponseMsg, l2_response_latency) {
+        // Atomic performed on the miss path: it keeps the whole line busy.
+        Cycles alu_wait := ticksToCycles(
+            L2cache.atomicALUQueueDelayLine(address));
+        enqueue(responseToCore_out, ResponseMsg, l2_response_latency + alu_wait, true) {
           out_msg.addr := address;
           out_msg.Type := CoherenceResponseType:TDSysResp;
           out_msg.Destination.add(in_msg.CURequestor);

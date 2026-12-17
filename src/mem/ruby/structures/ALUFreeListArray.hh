@@ -31,6 +31,9 @@
 #define __MEM_RUBY_STRUCTURES_ALUFREELISTARRAY_HH__
 
 #include <deque>
+#include <map>
+#include <unordered_map>
+#include <vector>
 
 #include "base/intmath.hh"
 #include "mem/ruby/common/TypeDefines.hh"
@@ -68,12 +71,46 @@ class ALUFreeListArray
     int m_block_size_bits = 0;
     std::deque<AccessRecord> busyALUs;
     unsigned int occupiedALUs;
+
+    // Service-queue model (queueAccess). Each of the numALUs ALUs keeps a
+    // timeline: the end of its last booking (tail) and the idle gaps it left
+    // before that (start -> end) that can still hold the shortest booking
+    // (minOccupancy of a service time). An atomic runs on one ALU, so at
+    // most numALUs run at once. A block serves one atomic at a time:
+    // blockFree is when its last booked atomic ends.
+    struct ALUTimeline
+    {
+        Tick tail = 0;
+        std::map<Tick, Tick> gaps;
+    };
+    std::vector<ALUTimeline> alus;
+    std::unordered_map<Addr, Tick> blockFree;
+    double minOccupancy = 1.0;
   public:
     ALUFreeListArray(unsigned int num_ALUs, Tick access_latency);
 
     bool tryAccess(Addr addr);
 
     void reserve(Addr addr);
+
+    // Service-queue model, used instead of tryAccess/reserve: an atomic on
+    // bytes [start, end) never stalls. It starts once every block_bytes
+    // block of the range has finished its earlier atomics and an ALU is
+    // free for long enough, keeps its blocks busy for the same
+    // (accessLatency - 1) cycles as reserve() and holds the ALU for
+    // occupancy times that, and the function returns how long it waited
+    // (0 if it starts at once).
+    Tick queueAccess(Addr start, Addr end, Addr block_bytes,
+                     double occupancy = 1.0);
+
+    // Smallest occupancy queueAccess will be given (idle gaps shorter than
+    // that booking are dropped).
+    void
+    setMinOccupancy(double occupancy)
+    {
+        assert(occupancy > 0.0 && occupancy <= 1.0);
+        minOccupancy = occupancy;
+    }
 
     Tick
     getLatency() const

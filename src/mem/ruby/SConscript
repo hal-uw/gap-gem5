@@ -67,6 +67,7 @@ DebugFlag('RubySystem')
 DebugFlag('RubyTester')
 DebugFlag('RubyStats')
 DebugFlag('RubyResourceStalls')
+DebugFlag('AtomicALUQueue')
 DebugFlag('RubyProtocol')
 DebugFlag('RubyHitMiss')
 

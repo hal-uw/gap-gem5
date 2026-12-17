@@ -41,6 +41,8 @@
 
 #include "mem/ruby/structures/CacheMemory.hh"
 
+#include <algorithm>
+
 #include "base/intmath.hh"
 #include "base/logging.hh"
 #include "debug/HtmMem.hh"
@@ -72,8 +74,21 @@ CacheMemory::CacheMemory(const Params &p)
     dataArray(p.dataArrayBanks, p.dataAccessLatency, p.start_index_bit),
     tagArray(p.tagArrayBanks, p.tagAccessLatency, p.start_index_bit),
     atomicALUArray(p.atomicALUs, p.atomicLatency),
+    m_atomic_alu_queue(p.atomicALUBlockBytes > 0),
+    m_atomic_alu_block_bytes(p.atomicALUBlockBytes),
+    m_atomic_alu_occupancy(p.atomicALUOccupancy),
     cacheMemoryStats(this)
 {
+    fatal_if(!m_atomic_alu_occupancy.empty() &&
+             m_atomic_alu_occupancy.size() != 5,
+             "atomicALUOccupancy needs 5 values (1, 2, 4, 8, 16 dwords)");
+    double min_occupancy = 1.0;
+    for (double f : m_atomic_alu_occupancy) {
+        fatal_if(f <= 0.0 || f > 1.0,
+                 "atomicALUOccupancy values must be in (0, 1]");
+        min_occupancy = std::min(min_occupancy, f);
+    }
+    atomicALUArray.setMinOccupancy(min_occupancy);
     m_cache_size = p.size;
     m_cache_assoc = p.assoc;
     m_replacementPolicy_ptr = p.replacement_policy;
@@ -591,6 +606,14 @@ CacheMemoryStats::CacheMemoryStats(statistics::Group *parent)
       ADD_STAT(numDataArrayStalls, "Number of stalls caused by data array"),
       ADD_STAT(numAtomicALUOperations, "Number of atomic ALU operations"),
       ADD_STAT(numAtomicALUArrayStalls, "Number of stalls caused by atomic ALU array"),
+      ADD_STAT(atomicALUQueueOps, "Atomics placed in the atomic ALU queue"),
+      ADD_STAT(atomicALUQueueWaitTicks,
+               "Total ticks atomics waited in the atomic ALU queue"),
+      ADD_STAT(atomicALUQueueMaxWaitTicks,
+               "Longest wait in the atomic ALU queue (ticks)"),
+      ADD_STAT(atomicALUQueueDwords,
+               "Dwords written by atomics in the atomic ALU queue (line-wide "
+               "miss-path atomics not counted)"),
       ADD_STAT(htmTransCommitReadSet, "Read set size of a committed "
                                       "transaction"),
       ADD_STAT(htmTransCommitWriteSet, "Write set size of a committed "
@@ -630,6 +653,15 @@ CacheMemoryStats::CacheMemoryStats(statistics::Group *parent)
         .flags(statistics::nozero);
 
     numAtomicALUArrayStalls
+        .flags(statistics::nozero);
+
+    atomicALUQueueOps
+        .flags(statistics::nozero);
+    atomicALUQueueWaitTicks
+        .flags(statistics::nozero);
+    atomicALUQueueMaxWaitTicks
+        .flags(statistics::nozero);
+    atomicALUQueueDwords
         .flags(statistics::nozero);
 
     htmTransCommitReadSet
@@ -702,7 +734,8 @@ CacheMemory::recordRequestType(CacheRequestType requestType, Addr addr)
         cacheMemoryStats.numTagArrayWrites++;
         return;
     case CacheRequestType_AtomicALUOperation:
-        if (m_resource_stalls)
+        // In queue mode the ALU is booked by atomicALUQueueDelay*().
+        if (m_resource_stalls && !m_atomic_alu_queue)
             atomicALUArray.reserve(addr);
         cacheMemoryStats.numAtomicALUOperations++;
         return;
@@ -710,6 +743,83 @@ CacheMemory::recordRequestType(CacheRequestType requestType, Addr addr)
         warn("CacheMemory access_type not found: %s",
              CacheRequestType_to_string(requestType));
     }
+}
+
+Tick
+CacheMemory::atomicALUQueueDelay(Addr addr, const WriteMask &mask)
+{
+    if (!m_atomic_alu_queue || !m_resource_stalls) {
+        return 0;
+    }
+    const Addr line = ruby::makeLineAddress(addr, floorLog2(m_block_size));
+    const int g = m_atomic_alu_block_bytes;
+    if (g <= 0 || g >= m_block_size || mask.getBlockSize() != m_block_size) {
+        return atomicALUQueueDelayLine(addr);
+    }
+    panic_if(m_block_size % g != 0,
+             "atomicALUBlockBytes %d does not divide the %d-byte line",
+             g, m_block_size);
+    const int first = mask.firstBitSet(true);
+    if (first >= m_block_size) {
+        return atomicALUQueueDelayLine(addr);
+    }
+    int last = first;
+    int dwords = 0;
+    for (int i = first; i < m_block_size; ++i) {
+        if (mask.test(i)) {
+            if (i / 4 != last / 4 || i == first) {
+                ++dwords;       // first written byte of a new 4-byte word
+            }
+            last = i;
+        }
+    }
+    cacheMemoryStats.atomicALUQueueDwords += dwords;
+    return recordAtomicQueueWait(atomicALUArray.queueAccess(
+        line + (first / g) * g, line + (last / g + 1) * g, g,
+        atomicALUOccupancyFraction(dwords)));
+}
+
+double
+CacheMemory::atomicALUOccupancyFraction(int dwords) const
+{
+    if (m_atomic_alu_occupancy.empty() || dwords >= 16) {
+        return m_atomic_alu_occupancy.empty() ? 1.0
+                                              : m_atomic_alu_occupancy[4];
+    }
+    if (dwords <= 1) {
+        return m_atomic_alu_occupancy[0];
+    }
+    // Points at 1, 2, 4, 8, 16 dwords; linear in between.
+    int k = floorLog2(dwords);              // dwords in [2^k, 2^(k+1))
+    const double lo = m_atomic_alu_occupancy[k];
+    const double hi = m_atomic_alu_occupancy[k + 1];
+    const double x = double(dwords - (1 << k)) / double(1 << k);
+    return lo + (hi - lo) * x;
+}
+
+Tick
+CacheMemory::recordAtomicQueueWait(Tick wait)
+{
+    cacheMemoryStats.atomicALUQueueOps++;
+    cacheMemoryStats.atomicALUQueueWaitTicks += wait;
+    if (wait > cacheMemoryStats.atomicALUQueueMaxWaitTicks.value())
+        cacheMemoryStats.atomicALUQueueMaxWaitTicks = wait;
+    return wait;
+}
+
+Tick
+CacheMemory::atomicALUQueueDelayLine(Addr addr)
+{
+    if (!m_atomic_alu_queue || !m_resource_stalls) {
+        return 0;
+    }
+    const Addr line = ruby::makeLineAddress(addr, floorLog2(m_block_size));
+    // Book every block of the line, so later per-block atomics wait for it.
+    const Addr g = (m_atomic_alu_block_bytes > 0 &&
+                    m_atomic_alu_block_bytes < m_block_size)
+                   ? m_atomic_alu_block_bytes : m_block_size;
+    return recordAtomicQueueWait(
+        atomicALUArray.queueAccess(line, line + m_block_size, g));
 }
 
 bool
@@ -738,6 +848,7 @@ CacheMemory::checkResourceAvailable(CacheResourceType res, Addr addr)
             return false;
         }
     } else if (res == CacheResourceType_AtomicALUArray) {
+        if (m_atomic_alu_queue) return true;   // waits are added to responses
         if (atomicALUArray.tryAccess(addr)) return true;
         else {
             DPRINTF(RubyResourceStalls,

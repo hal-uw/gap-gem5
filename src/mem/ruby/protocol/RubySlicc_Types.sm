@@ -238,6 +238,8 @@ structure (CacheMemory, external = "yes") {
   void setMRU(AbstractCacheEntry);
   void recordRequestType(CacheRequestType, Addr);
   bool checkResourceAvailable(CacheResourceType, Addr);
+  Tick atomicALUQueueDelay(Addr, WriteMask);
+  Tick atomicALUQueueDelayLine(Addr);
 
   // hardware transactional memory
   void htmCommitTransaction();
