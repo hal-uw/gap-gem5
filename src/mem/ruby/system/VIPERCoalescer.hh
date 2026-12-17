@@ -108,6 +108,7 @@ class VIPERCoalescer : public GPUCoalescer
     void makeWriteCompletePkts(CoalescedRequest* crequest);
 
     const bool m_atomic_lane_grouping;
+    const bool m_atomic_same_line_pipelining;
 
     // current cache invalidation packet
     // nullptr if there is no active cache invalidation request

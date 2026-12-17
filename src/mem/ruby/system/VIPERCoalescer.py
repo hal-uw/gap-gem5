@@ -46,3 +46,9 @@ class VIPERCoalescer(RubyGPUCoalescer):
         "share a word, otherwise per-quad grouping) and issue each line's "
         "requests of an instruction together",
     )
+    atomic_same_line_pipelining = Param.Bool(
+        False,
+        "With atomic_lane_grouping: issue an atomic instruction's requests "
+        "while earlier atomic instructions to the same line are still in "
+        "flight (never past a queued load or store)",
+    )

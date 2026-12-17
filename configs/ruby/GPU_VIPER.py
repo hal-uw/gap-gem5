@@ -217,6 +217,14 @@ class TCPCntrl(GPU_VIPER_TCP_Controller, CntrlBase):
         self.coalescer.atomic_lane_grouping = getattr(
             options, "atomic_coalescing", False
         )
+        self.coalescer.atomic_same_line_pipelining = getattr(
+            options, "atomic_same_line_issue", False
+        )
+        if (
+            self.coalescer.atomic_same_line_pipelining
+            and not self.coalescer.atomic_lane_grouping
+        ):
+            m5.util.fatal("--atomic-same-line-issue needs --atomic-coalescing")
 
         self.sequencer = RubySequencer(ruby_system=ruby_system)
         self.sequencer.version = self.seqCount()
@@ -727,6 +735,14 @@ def define_options(parser):
         help="MI300X atomic coalescing in the CU coalescers: group an atomic "
         "instruction's lanes into 64 B L2 requests (one per 64 B block when "
         "all words differ, otherwise per-quad grouping)",
+    )
+    parser.add_argument(
+        "--atomic-same-line-issue",
+        action="store_true",
+        default=False,
+        help="With --atomic-coalescing: a CU may issue an atomic instruction "
+        "to a line while its earlier atomics to it are in flight (never past "
+        "a pending load or store)",
     )
     parser.add_argument(
         "--tcp-num-banks",

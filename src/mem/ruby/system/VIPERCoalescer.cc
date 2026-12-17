@@ -62,6 +62,7 @@ namespace ruby
 VIPERCoalescer::VIPERCoalescer(const Params &p)
     : GPUCoalescer(p),
       m_atomic_lane_grouping(p.atomic_lane_grouping),
+      m_atomic_same_line_pipelining(p.atomic_same_line_pipelining),
       m_cache_inv_pkt(nullptr),
       m_num_pending_invs(0)
 {
@@ -264,13 +265,20 @@ VIPERCoalescer::issueReadyRequests(Addr address)
         return;
     }
     // Issue the atomic instruction at the head of the line's queue with all
-    // its requests (groups) for this line.
-    const auto seq = queue.front()->getSeqNum();
-    for (auto it = queue.begin();
-         it != queue.end() && (*it)->getSeqNum() == seq; ++it) {
-        if (!(*it)->isIssued()) {
-            (*it)->markIssued();
-            issueRequest(*it);
+    // its requests (groups) for this line; with same-line pipelining, also
+    // every later atomic instruction up to the first load or store.
+    auto it = queue.begin();
+    for (bool first = true;
+         it != queue.end() &&
+         (first || (m_atomic_same_line_pipelining &&
+                    (*it)->getFirstPkt()->isAtomicOp()));
+         first = false) {
+        const auto seq = (*it)->getSeqNum();
+        for (; it != queue.end() && (*it)->getSeqNum() == seq; ++it) {
+            if (!(*it)->isIssued()) {
+                (*it)->markIssued();
+                issueRequest(*it);
+            }
         }
     }
 }
