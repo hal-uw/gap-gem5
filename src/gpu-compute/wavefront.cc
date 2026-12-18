@@ -1115,16 +1115,19 @@ Wavefront::exec()
         flat_as_lm = (ii->executedAs() == enums::SC_GROUP);
     }
 
-    // Single precision ALU or Branch or Return or Special instruction
-    // Note, we use the same timing regardless of SP or DP ALU operation.
     if (ii->isALU() || ii->isSpecialOp() ||
         ii->isBranch() || ii->isNop() ||
         (ii->isKernArgSeg() && ii->isLoad()) ||
         ii->isArgSeg() || ii->isEndOfKernel() || ii->isReturn()) {
-        // this is to enforce a fixed number of cycles per issue slot per SIMD
         if (!ii->isScalar()) {
-            computeUnit->vectorALUs[simdId].set(computeUnit->
-                cyclesToTicks(computeUnit->issuePeriod));
+            // Model FP64 vector ALU instructions at one quarter
+            // the FP32 rate, including fused multiply-add.
+            Tick period =
+                computeUnit->cyclesToTicks(computeUnit->issuePeriod);
+            if (ii->isALU() && ii->isF64()) {
+                period *= 4;
+            }
+            computeUnit->vectorALUs[simdId].set(period);
         } else {
             computeUnit->scalarALUs[scalarAlu].set(computeUnit->
                 cyclesToTicks(computeUnit->scalarIssuePeriod));
