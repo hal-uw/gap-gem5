@@ -57,7 +57,7 @@ namespace gem5
 Shader::Shader(const Params &p)
     : ClockedObject(p),
       _activeCus(0),
-      _lastInactiveTick(0),
+      _lastActiveTick(0),
       cpuThread(nullptr),
       gpuTc(nullptr),
       cpuPointer(p.cpu_pointer),
@@ -296,7 +296,9 @@ Shader::dispatchWorkgroups(HSAQueueEntry *task)
 
             if (!cuList[curCu]->tickEvent.scheduled()) {
                 if (!_activeCus) {
-                    _lastInactiveTick = curTick();
+                    _lastActiveTick = curTick();
+                } else {
+                    updateShaderActiveTicks();
                 }
                 _activeCus++;
             }
@@ -555,15 +557,24 @@ Shader::sampleLineRoundTrip(const std::map<Addr, std::vector<Tick>> &lineMap)
 }
 
 void
+Shader::updateShaderActiveTicks()
+{
+    if (_activeCus > 0) {
+        // Count the shader's active interval once, regardless of CU overlap.
+        Tick now = curTick();
+        stats.shaderActiveTicks += now - _lastActiveTick;
+        _lastActiveTick = now;
+    }
+}
+
+void
 Shader::notifyCuSleep()
 {
-    // If all CUs attached to his shader are asleep, update shaderActiveTicks
     panic_if(_activeCus <= 0 || _activeCus > cuList.size(),
              "Invalid activeCu size\n");
+    updateShaderActiveTicks();
     _activeCus--;
     if (!_activeCus) {
-        stats.shaderActiveTicks += curTick() - _lastInactiveTick;
-
         if (kernelExitRequested) {
             kernelExitRequested = false;
             if (blitKernel) {
@@ -573,6 +584,20 @@ Shader::notifyCuSleep()
             }
         }
     }
+}
+
+void
+Shader::preDumpStats()
+{
+    updateShaderActiveTicks();
+    ClockedObject::preDumpStats();
+}
+
+void
+Shader::resetStats()
+{
+    updateShaderActiveTicks();
+    ClockedObject::resetStats();
 }
 
 void
