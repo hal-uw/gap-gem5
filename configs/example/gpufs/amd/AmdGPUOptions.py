@@ -338,6 +338,13 @@ def addAmdGPUOptions(parser):
     )
 
     parser.add_argument(
+        "--realtime-clock-mhz",
+        type=int,
+        default=100,
+        help="Rate in MHz of the real-time counter read by s_memrealtime "
+        "(100 on MI-series GPUs, 25 on Vega 20 / Radeon VII)",
+    )
+    parser.add_argument(
         "--memtime-latency",
         type=int,
         # Set to a default of 41 from micro-benchmarks

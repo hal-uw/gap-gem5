@@ -88,6 +88,7 @@ def createGPU(system, args):
                 scalar_mem_req_latency=args.scalar_mem_req_latency,
                 scalar_mem_resp_latency=args.scalar_mem_resp_latency,
                 memtime_latency=args.memtime_latency,
+                memrealtime_freq=f"{args.realtime_clock_mhz}MHz",
                 localDataStore=LdsState(
                     banks=args.numLdsBanks,
                     bankConflictPenalty=args.ldsBankConflictPenalty,

@@ -213,6 +213,11 @@ class ComputeUnit(ClockedObject):
         "Latency for memtimes in scalar memory pipeline. "
         "Specified in GPU clock cycles",
     )
+    memrealtime_freq = Param.Frequency(
+        "100MHz",
+        "Rate of the constant real-time counter that s_memrealtime "
+        "returns (100 MHz on MI-series GPUs, 25 MHz on Vega 20)",
+    )
     system = Param.System(Parent.any, "system object")
     cu_id = Param.Int("CU id")
     vrf_to_coalescer_bus_width = Param.Int(

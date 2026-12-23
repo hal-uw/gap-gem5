@@ -366,6 +366,8 @@ class ComputeUnit : public ClockedObject
     Tick scalar_resp_tick_latency;
 
     Tick memtime_latency;
+    // Period of the real-time counter read by s_memrealtime.
+    Tick memrealtime_period;
 
     /**
      * Number of WFs to schedule to each SIMD. This vector is populated
