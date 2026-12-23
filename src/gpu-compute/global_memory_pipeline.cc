@@ -30,7 +30,9 @@
  */
 
 #define __STDC_FORMAT_MACROS
+#include <algorithm>
 #include <cinttypes>
+#include "base/intmath.hh"
 #include "base/perfetto.hh"
 #include "debug/GPUCoalescer.hh"
 #include "debug/GPUMem.hh"
@@ -201,8 +203,24 @@ GlobalMemPipeline::exec()
         computeUnit.shader->sampleInstRoundTrip(m->getRoundTripTime());
         computeUnit.shader->sampleLineRoundTrip(m->getLineAddressTime());
 
-        // Mark write bus busy for appropriate amount of time
-        computeUnit.glbMemToVrfBus.set(m->time);
+        // Mark the coalescer->VRF (L1 data cache to core) bus busy while
+        // the returned data is written to the VRF: the vector bytes the
+        // instruction writes per lane (as counted for VRF writes in
+        // VectorRegisterFile::scheduleWriteOperandsFromLoad) times its
+        // active lanes, divided by the bus width, rounded up. This covers
+        // loads and atomics that return data.
+        constexpr int maxChargedBytesPerLane = 8;
+        if (m->isLoad() || m->isAtomicRet()) {
+            int bytesPerLane = std::min(
+                    m->numDstVecDWords() * (int)sizeof(uint32_t),
+                    maxChargedBytesPerLane);
+            int bytes = bytesPerLane * m->exec_mask.count();
+            computeUnit.glbMemToVrfBus.set(computeUnit.cyclesToTicks(
+                    Cycles(divCeil(bytes,
+                                   computeUnit.coalescerToVrfBusWidth))));
+        } else {
+            computeUnit.glbMemToVrfBus.set(m->time);
+        }
         if (!computeUnit.shader->coissue_return)
             w->computeUnit->vectorGlobalMemUnit.set(m->time);
     }
@@ -220,7 +238,9 @@ GlobalMemPipeline::exec()
                    !computeUnit.vectorGlobalMemUnit.rdy()) {
             stats.resp_stalled_by_vector_global_mem_unit++;
         }
-        assert(false);
+        // A ready response can legitimately wait here now that the
+        // coalescer->VRF bus is held for the returned bytes (staging
+        // ec1abed3b5/a2e38f9445), so this is a stall, not an error.
     } else if (computeUnit.is_traced) {
         perfettoLogger.writePerfettoLog(perfettoSlice(computeUnit.name()+"."+"GlobalMem", "", curTick(), curTick(), "NA"), {});
     }
