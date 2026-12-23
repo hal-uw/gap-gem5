@@ -61,30 +61,36 @@ ALUFreeListArray::ALUFreeListArray(unsigned int num_ALUs, Tick access_latency)
 {
     this->numALUs = num_ALUs;
     this->accessLatency = access_latency;
+
+    occupiedALUs = 0;
 }
 
 bool ALUFreeListArray::tryAccess(Addr addr)
 {
+    if (accessLatency == 0)
+        return true;
+
     uint32_t accesses_this_tick = 0;
 
-    // Remove requests from the tail of the queue that occured more than
-    // accessLatency ticks ago
-    Tick oldestValidRecordStart = curTick() - this->accessLatency;
-
-    while (accessQueue.size() > 0 &&
-         (accessQueue.back().startTick < oldestValidRecordStart)) {
-        accessQueue.pop_back();
+    // Free the ALUs whose requests have left the pipeline
+    while (accesses_this_tick < numALUs) {
+        if (busyALUs.size() > 0 &&
+            busyALUs.back().endTick < curTick()) {
+            busyALUs.pop_back();
+            occupiedALUs--;
+        } else {
+            break;
+        }
+        accesses_this_tick++;
     }
 
-    for (AccessRecord& record : accessQueue) {
-        // Block access if we would be using more ALUs than we have in a
-        // single tick
-        if (record.startTick == curTick() &&
-            (++accesses_this_tick > numALUs)) {
-            return false;
-        }
+    // Reject the request when every ALU is in use
+    if (occupiedALUs >= numALUs) {
+        return false;
+    }
 
-        // Block access if the line is already being used
+    // Block access if the line is already being used
+    for (AccessRecord& record: busyALUs) {
         if (record.lineAddr == makeLineAddress(addr)) {
             return false;
         }
@@ -98,8 +104,16 @@ void ALUFreeListArray::reserve(Addr addr)
     // Only called after tryAccess, so we know queue is up to date and that
     // the access is valid
 
-    // Add record to queue
-    accessQueue.push_front(AccessRecord(makeLineAddress(addr), curTick()));
+    if (accessLatency == 0)
+        return;
+
+    // accessLatency is in ticks here (CacheMemory converts it), so the
+    // request occupies its ALU until one clock before the latency ends.
+    busyALUs.push_front(
+            AccessRecord(makeLineAddress(addr),
+            curTick(), curTick() + accessLatency - clockPeriod));
+
+    occupiedALUs++;
 }
 
 } // namespace ruby

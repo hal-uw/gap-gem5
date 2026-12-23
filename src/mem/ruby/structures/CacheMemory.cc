@@ -79,6 +79,7 @@ CacheMemory::CacheMemory(const Params &p)
 {
     m_cache_size = p.size;
     m_cache_assoc = p.assoc;
+    atomicALUArray.setClockPeriod(p.ruby_system->clockPeriod());
     m_replacementPolicy_ptr = p.replacement_policy;
     m_start_index_bit = p.start_index_bit;
     m_is_instruction_only_cache = p.is_icache;
